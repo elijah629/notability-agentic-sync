@@ -7,9 +7,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
-};
 
 use crate::{audio::hash_bytes, config::Config, folders::Folders, state::private_directory};
 
@@ -20,13 +17,57 @@ pub struct Credentials {
 
 fn service(config: &Config) -> String {
     let digest = hash_bytes(config.root_dir.as_os_str().as_encoded_bytes());
-    format!("local.homelab.notability-agentic-sync.{}", &digest[..16])
+    format!(
+        "local.homelab.notability-agentic-sync.keychain.{}",
+        &digest[..16]
+    )
+}
+
+fn fetch_password(service: &str, user: &str) -> Result<Vec<u8>> {
+    let output = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", user, "-w"])
+        .stdin(Stdio::null())
+        .output()
+        .context("Read macOS Keychain")?;
+    ensure!(
+        output.status.success(),
+        "Keychain credential for {user} is unavailable"
+    );
+    let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    ensure!(
+        bytes.len() == 43
+            && URL_SAFE_NO_PAD
+                .decode(bytes)
+                .is_ok_and(|decoded| decoded.len() == 32),
+        "Keychain returned a malformed credential for {user}"
+    );
+    Ok(bytes.to_vec())
 }
 
 fn load_password(config: &Config, user: &str) -> Result<Vec<u8>> {
-    get_generic_password(&service(config), user).with_context(|| {
-        format!("Read Keychain credential for {user}. Run setup as the login user.")
-    })
+    fetch_password(&service(config), user)
+}
+
+fn set_password(service: &str, user: &str, password: &str) -> Result<()> {
+    // The macOS tool is the trusted Keychain application across binary upgrades.
+    // Its command interpreter reads the generated, URL-safe secret from stdin.
+    let mut child = Command::new("/usr/bin/security")
+        .args(["-q", "-i"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().context("Open Keychain input")?;
+    writeln!(
+        input,
+        "add-generic-password -U -s {service} -a {user} -T /usr/bin/security -w {password}"
+    )?;
+    drop(input);
+    ensure!(
+        child.wait()?.success() && fetch_password(service, user)? == password.as_bytes(),
+        "Could not save macOS Keychain credential for {user}"
+    );
+    Ok(())
 }
 
 impl Credentials {
@@ -97,7 +138,7 @@ pub fn setup(
     let result: Result<()> = (|| {
         for user in [&config.backup_user, &config.library_user] {
             let pass = password()?;
-            set_generic_password(&service, user, pass.as_bytes())?;
+            set_password(&service, user, &pass)?;
             created.push(user);
         }
         temporary.persist_noclobber(&file)?;
@@ -105,7 +146,11 @@ pub fn setup(
     })();
     if result.is_err() {
         for user in created {
-            let _ = delete_generic_password(&service, user);
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-generic-password", "-s", &service, "-a", user])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
     result?;
