@@ -1,0 +1,16 @@
+webdav_url = "https://nas.example.local/webdav/notes/"
+# webdav_user = "notes-processor"
+originals_dir = "Originals"
+state_dir = "./private-state"
+whisper_model = "./ggml-large-v3.bin"
+
+ffmpeg = "/opt/homebrew/bin/ffmpeg"
+whisper_cli = "/opt/homebrew/bin/whisper-cli"
+language = "auto"
+poll_seconds = 60
+settle_seconds = 3
+max_note_mib = 2048
+
+# vad_model = "./ggml-silero-v6.2.0.bin"
+# webdav_ca_pem = "./nas-ca.pem"
+# allow_insecure_http = true
