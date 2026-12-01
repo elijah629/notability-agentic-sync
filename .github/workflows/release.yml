@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: macos-release-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -28,6 +28,26 @@ jobs:
           test "$(uname -m)" = arm64
           rustup update stable
           rustup default stable
+      - name: Cache Rust dependencies and compiled libraries
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-15-arm64
+          cache-bin: "false"
+          cache-on-failure: "true"
+      - name: Identify Swift toolchain
+        id: swift
+        run: |
+          fingerprint=$( { swift --version; xcodebuild -version; xcrun --sdk macosx --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Cache SwiftPM dependencies and build products
+        uses: actions/cache@v5
+        with:
+          path: |
+            parakeet/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.fingerprint }}-${{ hashFiles('parakeet/Package.swift', 'parakeet/Package.resolved') }}-${{ hashFiles('parakeet/Sources/**/*.swift') }}
+          restore-keys: |
+            swiftpm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.fingerprint }}-${{ hashFiles('parakeet/Package.swift', 'parakeet/Package.resolved') }}-
       - name: Test
         run: |
           cargo test --workspace --locked
