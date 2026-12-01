@@ -16,8 +16,8 @@ pub struct Config {
     pub listen: SocketAddr,
     #[serde(default = "backup_user")]
     pub backup_user: String,
-    #[serde(default = "library_user")]
-    pub library_user: String,
+    #[serde(rename = "library_user", default, skip_serializing)]
+    _retired_library_user: Option<String>,
     pub state_dir: PathBuf,
     pub whisper_model: PathBuf,
     #[serde(default = "ffmpeg")]
@@ -107,7 +107,7 @@ impl Config {
                         .all(|byte| byte.is_ascii_lowercase()),
             "language must be auto or a Whisper language code"
         );
-        result.validate_users()?;
+        result.validate_user()?;
         ensure!(
             result.listen.ip().is_loopback(),
             "Use a loopback listen address behind an HTTPS proxy"
@@ -115,19 +115,14 @@ impl Config {
         Ok(result)
     }
 
-    pub fn validate_users(&self) -> Result<()> {
-        for username in [&self.backup_user, &self.library_user] {
-            ensure!(
-                (1..=64).contains(&username.len())
-                    && username
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-                "Invalid WebDAV username"
-            );
-        }
+    pub fn validate_user(&self) -> Result<()> {
+        let username = &self.backup_user;
         ensure!(
-            self.backup_user != self.library_user,
-            "Backup and library users must be different"
+            (1..=64).contains(&username.len())
+                && username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "Invalid WebDAV username"
         );
         Ok(())
     }
@@ -145,7 +140,7 @@ impl Config {
             whisper_model,
             listen,
             backup_user,
-            library_user: library_user(),
+            _retired_library_user: None,
             ffmpeg: ffmpeg(),
             whisper_cli: whisper(),
             language: auto(),
@@ -187,7 +182,4 @@ pub fn listen() -> SocketAddr {
 }
 pub fn backup_user() -> String {
     "notability".to_owned()
-}
-fn library_user() -> String {
-    "notability-reader".to_owned()
 }

@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Create Raw and Processed, generate accounts and store passwords in Keychain.
+    /// Create Raw and Processed, generate the backup account and store its password in Keychain.
     Setup {
         root: PathBuf,
         #[arg(long)]
@@ -41,8 +41,6 @@ enum Action {
     },
     /// Show the local WebDAV connection details or copy its password.
     Credentials {
-        #[arg(long)]
-        library: bool,
         #[arg(long)]
         copy: bool,
     },
@@ -87,8 +85,8 @@ fn run(cli: Cli) -> Result<()> {
         return credentials::setup(&cli.config, root, model, listen, username);
     }
     let config = Config::read(&cli.config)?;
-    if let Action::Credentials { library, copy } = cli.command {
-        return credentials::show(&config, library, copy);
+    if let Action::Credentials { copy } = cli.command {
+        return credentials::show(&config, copy);
     }
     if let Action::LaunchAgent { output, executable } = &cli.command {
         return write_launch_agent(&cli.config, &config, output, executable.as_deref());
@@ -102,7 +100,7 @@ fn run(cli: Cli) -> Result<()> {
         )?;
         state::private_directory(&config.state_dir)?;
         folders.check_writable()?;
-        credentials::Credentials::load(&config)?;
+        credentials::load(&config)?;
         println!("Local tools, model, private state, source and processed folders are available.");
         return Ok(());
     }
@@ -145,7 +143,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn serve(config: Config, folders: Folders, state: State) -> Result<()> {
-    let credentials = credentials::Credentials::load(&config)?;
+    let credentials = credentials::load(&config)?;
     let (wake, signals) = std::sync::mpsc::sync_channel(1);
     let router = dav_server::router(&config, &folders, credentials, wake.clone())?;
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -10,11 +10,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use crate::{audio::hash_bytes, config::Config, folders::Folders, state::private_directory};
 
-pub struct Credentials {
-    pub backup: Vec<u8>,
-    pub library: Vec<u8>,
-}
-
 fn service(config: &Config) -> String {
     let digest = hash_bytes(config.root_dir.as_os_str().as_encoded_bytes());
     format!(
@@ -44,10 +39,6 @@ fn fetch_password(service: &str, user: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
-fn load_password(config: &Config, user: &str) -> Result<Vec<u8>> {
-    fetch_password(&service(config), user)
-}
-
 fn set_password(service: &str, user: &str, password: &str) -> Result<()> {
     // The macOS tool is the trusted Keychain application across binary upgrades.
     // Its command interpreter reads the generated, URL-safe secret from stdin.
@@ -70,13 +61,8 @@ fn set_password(service: &str, user: &str, password: &str) -> Result<()> {
     Ok(())
 }
 
-impl Credentials {
-    pub fn load(config: &Config) -> Result<Self> {
-        Ok(Self {
-            backup: load_password(config, &config.backup_user)?,
-            library: load_password(config, &config.library_user)?,
-        })
-    }
+pub fn load(config: &Config) -> Result<Vec<u8>> {
+    fetch_password(&service(config), &config.backup_user)
 }
 
 fn password() -> Result<String> {
@@ -113,7 +99,7 @@ pub fn setup(
         None => support.join("ggml-large-v3.bin"),
     };
     let config = Config::new(root, state, model, listen, username);
-    config.validate_users()?;
+    config.validate_user()?;
     for dir in [config.source_dir(), config.processed_dir()] {
         match fs::DirBuilder::new().recursive(false).create(&dir) {
             Ok(()) => {}
@@ -134,42 +120,27 @@ pub fn setup(
     temporary.as_file().sync_all()?;
 
     let service = service(&config);
-    let mut created = Vec::new();
-    let result: Result<()> = (|| {
-        for user in [&config.backup_user, &config.library_user] {
-            let pass = password()?;
-            set_password(&service, user, &pass)?;
-            created.push(user);
-        }
-        temporary.persist_noclobber(&file)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        for user in created {
-            let _ = Command::new("/usr/bin/security")
-                .args(["delete-generic-password", "-s", &service, "-a", user])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+    let user = &config.backup_user;
+    set_password(&service, user, &password()?)?;
+    if let Err(error) = temporary.persist_noclobber(&file) {
+        let _ = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &service, "-a", user])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return Err(error.into());
     }
-    result?;
     println!(
-        "Configured {} with fresh Keychain credentials.",
+        "Configured {} with a fresh Keychain credential.",
         file.display()
     );
     Ok(())
 }
 
-pub fn show(config: &Config, library: bool, copy: bool) -> Result<()> {
-    let user = if library {
-        &config.library_user
-    } else {
-        &config.backup_user
-    };
-    let url = if library { "/library/" } else { "/" };
-    let pass = load_password(config, user)?;
-    println!("Local URL http://{}{url}\nUsername {user}", config.listen);
+pub fn show(config: &Config, copy: bool) -> Result<()> {
+    let user = &config.backup_user;
+    let pass = load(config)?;
+    println!("Local URL http://{}/\nUsername {user}", config.listen);
     if copy {
         let mut output = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())

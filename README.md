@@ -1,6 +1,6 @@
 # Notability Agentic Sync
 
-One macOS background service accepts native Notability backups from an iPad, renders annotated PDFs, and transcribes embedded recordings locally with Whisper large-v3. It serves the archive through a separate read-only WebDAV account. The processor reads the local backup folder directly and wakes after uploads or filesystem changes.
+One macOS background service accepts native Notability backups from an iPad, renders annotated PDFs, and transcribes embedded recordings locally with Whisper large-v3. It writes the finished archive to a local folder. The processor reads the local backup folder directly and wakes after uploads or filesystem changes.
 
 ```text
 Notability/
@@ -43,14 +43,13 @@ printf '%s  %s\n' \
 "$app" setup /path/to/NAS/Notability
 "$app" doctor
 "$app" credentials --copy
-"$app" credentials --library --copy
 ```
 
-Setup creates `Raw/` and `Processed/`, generates independent passwords for `notability` and `notability-reader`, and stores them in the login Keychain. Change paths, the listen port, the language, and timing settings in `~/Library/Application Support/Notability Agentic Sync/config.toml`. Use `--config` to choose a different configuration. Passwords stay out of the TOML file. Only use the reader password for agents.
+Setup creates `Raw/` and `Processed/`, generates a password for `notability`, and stores it in the login Keychain. Change paths, the listen port, the language, and timing settings in `~/Library/Application Support/Notability Agentic Sync/config.toml`. Use `--config` to choose a different configuration. The password stays out of the TOML file.
 
 - Configure Notability's third-party backup to use its native export format and the HTTPS base URL of the server. The base URL maps to `Raw/`.
-- Give agents the same server's `/library/` URL and the reader account. Start at `/library/Processed/index.md` for links to PDFs, native files, and timestamped Markdown.
-- The service binds to loopback. Use an existing private HTTPS reverse proxy, such as Tailscale Serve, for the iPad or other devices. Forward the base URL and `/library/` paths to the app.
+- Start at the local `Processed/index.md` for links to PDFs, native files, and timestamped Markdown. A separate tool can copy processed files to cloud storage for remote access.
+- The service binds to loopback. Point an HTTPS reverse proxy at that address for iPad backups. Tailscale Serve works for devices on your tailnet and Funnel works for public HTTPS access with the backup login. Keep the strong, generated Keychain password.
 
 ```sh
 mkdir -p "$HOME/Library/LaunchAgents"

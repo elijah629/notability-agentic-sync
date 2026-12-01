@@ -20,15 +20,12 @@ use percent_encoding::percent_decode_str;
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore};
 
-use crate::{config::Config, credentials::Credentials, folders::Folders};
+use crate::{config::Config, folders::Folders};
 
 struct Share {
     raw: PathBuf,
-    root: PathBuf,
     backup: DavHandler,
-    library: DavHandler,
     backup_login: Vec<u8>,
-    library_login: Vec<u8>,
     slots: Semaphore,
     max_size: usize,
     wake: SyncSender<()>,
@@ -37,7 +34,7 @@ struct Share {
 pub fn router(
     config: &Config,
     folders: &Folders,
-    credentials: Credentials,
+    password: Vec<u8>,
     wake: SyncSender<()>,
 ) -> Result<Router> {
     let root = config.root_dir.canonicalize()?;
@@ -50,22 +47,12 @@ pub fn router(
         .filesystem(LocalFs::new(&raw, false, false, false))
         .locksystem(MemLs::new())
         .build_handler();
-    let library = DavHandler::builder()
-        .filesystem(LocalFs::new(&root, false, false, false))
-        .strip_prefix("/library")
-        .build_handler();
-    let login = |user: &str, pass: Vec<u8>| {
-        let mut combined = format!("{user}:").into_bytes();
-        combined.extend(pass);
-        combined
-    };
+    let mut backup_login = format!("{}:", config.backup_user).into_bytes();
+    backup_login.extend(password);
     let data = Arc::new(Share {
-        root,
         raw,
         backup,
-        library,
-        backup_login: login(&config.backup_user, credentials.backup),
-        library_login: login(&config.library_user, credentials.library),
+        backup_login,
         slots: Semaphore::new(16),
         max_size: config.size_limit() as usize,
         wake,
@@ -82,13 +69,13 @@ pub async fn serve(listener: TcpListener, router: Router) -> Result<()> {
 async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
     let method = req.method().as_str();
     let path = req.uri().path();
-    let library = in_library(path);
-    let login = if library {
-        &share.library_login
-    } else {
-        &share.backup_login
-    };
-    if !authenticated(req.headers().get(header::AUTHORIZATION), login) {
+    if retired_path(path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !authenticated(
+        req.headers().get(header::AUTHORIZATION),
+        &share.backup_login,
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             [(
@@ -100,23 +87,20 @@ async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
     }
 
     let reading = matches!(method, "OPTIONS" | "GET" | "HEAD" | "PROPFIND");
-    if library && !reading
-        || !library
-            && !matches!(
-                method,
-                "OPTIONS"
-                    | "GET"
-                    | "HEAD"
-                    | "PROPFIND"
-                    | "PROPPATCH"
-                    | "PUT"
-                    | "MKCOL"
-                    | "MOVE"
-                    | "DELETE"
-                    | "LOCK"
-                    | "UNLOCK"
-            )
-    {
+    if !matches!(
+        method,
+        "OPTIONS"
+            | "GET"
+            | "HEAD"
+            | "PROPFIND"
+            | "PROPPATCH"
+            | "PUT"
+            | "MKCOL"
+            | "MOVE"
+            | "DELETE"
+            | "LOCK"
+            | "UNLOCK"
+    ) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     if method == "PROPFIND"
@@ -130,18 +114,8 @@ async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
     let Ok(_slot) = share.slots.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let relative = if library {
-        path.strip_prefix("/library").unwrap_or_default()
-    } else {
-        path
-    };
-    let safe = check_path(
-        if library { &share.root } else { &share.raw },
-        relative,
-        library,
-    );
-    if !safe
-        || !library && !reading && relative.trim_matches('/').is_empty() && method != "PROPPATCH"
+    if !check_path(&share.raw, path)
+        || !reading && path.trim_matches('/').is_empty() && method != "PROPPATCH"
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -153,9 +127,9 @@ async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
             .and_then(|value| value.parse::<Uri>().ok());
         if destination.as_ref().is_none_or(|uri| {
             uri.path().trim_matches('/').is_empty()
-                || in_library(uri.path())
+                || retired_path(uri.path())
                 || uri.query().is_some()
-                || !check_path(&share.raw, uri.path(), false)
+                || !check_path(&share.raw, uri.path())
         }) {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -176,12 +150,7 @@ async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
     }
     let modified = matches!(method, "PUT" | "MKCOL" | "MOVE" | "DELETE");
     let req = req.map(|body| Body::new(Limited::new(body, limit)));
-    let handler = if library {
-        &share.library
-    } else {
-        &share.backup
-    };
-    match tokio::time::timeout(Duration::from_secs(1800), handler.handle(req)).await {
+    match tokio::time::timeout(Duration::from_secs(1800), share.backup.handle(req)).await {
         Ok(response) => {
             if modified && response.status().is_success() {
                 let _ = share.wake.try_send(());
@@ -192,7 +161,7 @@ async fn request(State(share): State<Arc<Share>>, req: Request) -> Response {
     }
 }
 
-fn in_library(path: &str) -> bool {
+fn retired_path(path: &str) -> bool {
     path == "/library" || path.starts_with("/library/")
 }
 
@@ -210,21 +179,13 @@ fn authenticated(header: Option<&HeaderValue>, expected: &[u8]) -> bool {
             .is_ok_and(|value| bool::from(value.ct_eq(expected)))
 }
 
-fn check_path(base: &Path, path: &str, library: bool) -> bool {
+fn check_path(base: &Path, path: &str) -> bool {
     let mut current = base.to_owned();
-    for (index, part) in path
-        .trim_matches('/')
-        .split('/')
-        .filter(|p| !p.is_empty())
-        .enumerate()
-    {
+    for part in path.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
         let Ok(part) = percent_decode_str(part).decode_utf8() else {
             return false;
         };
         if matches!(part.as_ref(), "." | "..") || part.contains(['/', '\\', '\0']) {
-            return false;
-        }
-        if library && index == 0 && !matches!(part.as_ref(), "Raw" | "Processed") {
             return false;
         }
         current.push(part.as_ref());
@@ -244,7 +205,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn routes_separate_backup_writes_from_library_reads() {
+    async fn public_webdav_exposes_only_the_authenticated_backup_folder() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("notes");
         let raw = root.join("Raw");
@@ -259,18 +220,8 @@ mod tests {
         );
         let folders = Folders::open(&raw, &root.join("Processed"), &state).unwrap();
         let (wake, pending) = std::sync::mpsc::sync_channel(1);
-        let app = router(
-            &config,
-            &folders,
-            Credentials {
-                backup: b"write-key".to_vec(),
-                library: b"read-key".to_vec(),
-            },
-            wake,
-        )
-        .unwrap();
+        let app = router(&config, &folders, b"write-key".to_vec(), wake).unwrap();
         let writer = format!("Basic {}", STANDARD.encode("writer:write-key"));
-        let reader = format!("Basic {}", STANDARD.encode("notability-reader:read-key"));
         let call = |method: &'static str, path: &'static str, auth: String| {
             let app = app.clone();
             async move {
@@ -298,21 +249,18 @@ mod tests {
         );
         assert!(pending.try_recv().is_ok());
         assert_eq!(fs::read(raw.join("fixture.note")).unwrap(), b"test backup");
+        fs::write(folders.processed.join("index.md"), b"private library").unwrap();
         assert_eq!(
-            call("PROPFIND", "/library/", reader.clone()).await,
-            StatusCode::MULTI_STATUS
+            call("GET", "/library/Processed/index.md", writer.clone()).await,
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
-            call("GET", "/library/Raw/fixture.note", reader.clone()).await,
-            StatusCode::OK
+            call("GET", "/Processed/index.md", writer.clone()).await,
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
-            call("GET", "/library/Raw/fixture.note", writer.clone()).await,
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            call("PUT", "/library/Raw/fixture.note", reader).await,
-            StatusCode::METHOD_NOT_ALLOWED
+            call("PROPFIND", "/library/", String::new()).await,
+            StatusCode::NOT_FOUND
         );
         let target = temp.path().join("outside");
         fs::write(&target, b"outside").unwrap();
