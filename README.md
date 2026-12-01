@@ -37,6 +37,25 @@ printf '%s  %s\n' \
   "$support/ggml-large-v3.bin" | shasum -a 256 -c
 ```
 
+## Upgrade from GitHub Releases
+
+Every successful main-branch build publishes a commit-specific Apple Silicon
+archive and SHA-256 checksum to [Releases](https://github.com/elijah629/notability-agentic-sync/releases).
+On macOS 15 or later, with GitHub CLI installed and authenticated, run:
+
+```sh
+sh scripts/update-from-release.sh
+```
+
+The updater downloads the latest release, checks its checksum, installs the
+binary using the versioned installer, refreshes the optional installed Drive
+helper and restarts the note service if loaded. It preserves existing
+configuration, credentials, notes and processing state. Initial setup and
+runtime tools (Whisper, FFmpeg and the model) are still required on the Mac.
+
+To use the updater without a source checkout, download the script once from
+the repository and save it locally. Inspect it before running it.
+
 ## Configure and run
 
 ```sh
