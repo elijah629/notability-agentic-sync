@@ -103,14 +103,19 @@ The default destination is `School/Notability/Processed` in My Drive. Use
 change the default five-minute interval. Keep the destination private.
 Pass `--include-raw` to both run and install if native .note/.ntb backups
 should also be copied under the sibling Raw folder. Without that flag,
-native links in Markdown resolve only in the local archive.
-The helper copies files directly using Python filesystem operations, preserving modification times and publishing via atomic replacement. The desktop Drive application handles network uploads; the helper's
-success indicates a local copy, not confirmed upload to the cloud.
+the Drive copy omits native links.
+The helper follows the published index and keeps one current `note.pdf` and
+`note.md` per note folder. Subsequent revisions replace those stable paths
+atomically. Export checksums are stored locally to avoid rewriting unchanged
+files. Google Drive handles the upload after the helper finishes.
 
 To update a previously installed agent, boot it out with
 `launchctl bootout "gui/$(id -u)/local.homelab.notability-drive-sync"`,
-rerun install and bootstrap again. Logs are in the Notability Agentic Sync
-application support directory.
+rerun install and bootstrap again. The helper ships in the Actions release and `notability-update` refreshes an
+installed copy. The timed LaunchAgent runs it independently of the main app.
+Use `launchctl kickstart "gui/$(id -u)/local.homelab.notability-drive-sync"`
+to run the installed job now. Logs and the export ledger live in
+`~/Library/Application Support/Notability Drive Sync`.
 
 ## Renderer and tests
 

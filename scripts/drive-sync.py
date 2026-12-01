@@ -2,6 +2,9 @@
 """Copy Notability's published library to a private, mounted Google Drive folder."""
 import argparse
 import fnmatch
+import hashlib
+import json
+import re
 import fcntl
 import stat
 import os
@@ -11,9 +14,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 
 LABEL = "local.homelab.notability-drive-sync"
-SUPPORT = Path.home() / "Library/Application Support/Notability Agentic Sync"
+SUPPORT = Path.home() / "Library/Application Support/Notability Drive Sync"
+INDEX_LINK = re.compile(r"\]\(([^()\n]+/note\.md)\)(?: · |$)")
+PDF_LINK = re.compile(r"^\[Rendered PDF\]\((note-[0-9a-f]{64}\.pdf)\)(?: · (\[Native backup\]\(.+\)))?$")
 
 
 def inside(a, b):
@@ -113,6 +119,92 @@ def copy(root, dest, kind, extensions, dry_run):
     print(f"{kind}: {count} files {'would be copied' if dry_run else 'copied'}")
 
 
+def processed_plan(source, include_raw):
+    index = (source / "index.md").read_text(encoding="utf-8")
+    seen = set()
+    for line in index.splitlines():
+        if not line.startswith("- ["):
+            continue
+        link = INDEX_LINK.search(line)
+        if not link:
+            raise ValueError("Unrecognised link in the published index")
+        parts = unquote(link[1], errors="strict").split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError("Unsafe link in the published index")
+        relative = Path(*parts)
+        entry = source / relative
+        if entry.resolve(strict=True) != entry or not entry.is_file() or relative in seen:
+            raise ValueError("Invalid or duplicate note entry in the published index")
+        seen.add(relative)
+        markdown = entry.read_text(encoding="utf-8")
+        lines = markdown.splitlines(keepends=True)
+        reference = PDF_LINK.fullmatch(lines[2].rstrip("\n")) if len(lines) > 2 else None
+        if not reference:
+            raise ValueError("A published note does not reference a current PDF")
+        pdf = entry.parent / reference[1]
+        if pdf.is_symlink() or not pdf.is_file():
+            raise ValueError("A published PDF is unavailable")
+        native_link = " · " + reference[2] if include_raw and reference[2] else ""
+        lines[2] = f"[Rendered PDF](note.pdf){native_link}\n"
+        yield relative, "".join(lines).encode("utf-8"), pdf
+    if not include_raw:
+        index = index.replace("its rendered PDF, native backup, and any timestamped recordings",
+                              "its rendered PDF and any timestamped recordings")
+    yield Path("index.md"), index.encode("utf-8"), None
+
+
+def write_pdf(path, source, expected):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".notability-sync-", delete=False) as out:
+        temporary = Path(out.name)
+        try:
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as pdf:
+                digest = hashlib.sha256()
+                for data in iter(lambda: pdf.read(1024 * 1024), b""):
+                    digest.update(data)
+                    out.write(data)
+            if digest.hexdigest() != expected:
+                raise ValueError("A published PDF changed while being copied")
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def copy_processed(root, dest, include_raw, dry_run):
+    target = dest / "Processed"
+    key = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:16]
+    ledger = SUPPORT / f"revisions-{key}.json"
+    before = json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else {}
+    current = {}
+    copied = 0
+
+    def publish(relative, revision, size, put):
+        nonlocal copied
+        path = target / relative
+        if path.resolve() != path or (path.exists() and not path.is_file()):
+            raise ValueError("Unsafe processed destination")
+        name = relative.as_posix()
+        if before.get(name) != revision or not path.is_file() or path.stat().st_size != size:
+            if not dry_run:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                put(path)
+            copied += 1
+        current[name] = revision
+
+    plan = list(processed_plan(root / "Processed", include_raw))
+    for path, markdown, pdf in plan:
+        if pdf is not None:
+            digest = pdf.stem[5:]
+            publish(path.with_name("note.pdf"), digest, pdf.stat().st_size,
+                    lambda output: write_pdf(output, pdf, digest))
+        digest = hashlib.sha256(markdown).hexdigest()
+        publish(path, digest, len(markdown), lambda output: atomic_write(output, markdown, 0o600))
+    if not dry_run and current != before:
+        atomic_write(ledger, json.dumps(current, sort_keys=True).encode("utf-8"), 0o600)
+    print(f"Processed: {copied} current files {'would be copied' if dry_run else 'copied'}")
+
+
 def run(args):
     root, drive, dest = locations(args)
     SUPPORT.mkdir(parents=True, exist_ok=True)
@@ -121,7 +213,7 @@ def run(args):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if args.include_raw:
             copy(root, dest, "Raw", ["*.[nN][oO][tT][eE]", "*.[nN][tT][bB]"], args.dry_run)
-        copy(root, dest, "Processed", ["*.pdf", "*.md"], args.dry_run)
+        copy_processed(root, dest, args.include_raw, args.dry_run)
 
 
 def atomic_write(path, data, mode):
@@ -144,7 +236,7 @@ def install(args):
     executable = Path.home() / ".local/bin/notability-drive-sync.py"
     atomic_write(executable, Path(__file__).read_bytes(), 0o700)
     plist = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    argv = [sys.executable, str(executable), "run", "--source", str(root),
+    argv = ["/usr/bin/python3", str(executable), "run", "--source", str(root),
             "--drive", str(drive), "--folder", args.folder]
     if args.include_raw:
         argv.append("--include-raw")
@@ -154,8 +246,8 @@ def install(args):
         "RunAtLoad": True,
         "StartInterval": args.interval,
         "ProcessType": "Background",
-        "StandardOutPath": str(SUPPORT / "drive-sync.log"),
-        "StandardErrorPath": str(SUPPORT / "drive-sync-error.log"),
+        "StandardOutPath": str(SUPPORT / "sync.log"),
+        "StandardErrorPath": str(SUPPORT / "sync-error.log"),
     }
     atomic_write(plist, plistlib.dumps(definition), 0o600)
     print(f"Installed {plist}")

@@ -53,7 +53,7 @@ jobs:
           cargo test --workspace --locked
           sh -n scripts/update-from-release.sh
           sh -n scripts/install-local.sh
-          python3 -m py_compile scripts/drive-sync.py
+          python3 -B tests/drive_sync_test.py
           cargo build --locked
           python3 tests/folder_integration.py
       - name: Build and package
