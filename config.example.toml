@@ -1,15 +1,11 @@
 # 'setup' creates this and stores the backup password in Keychain.
 root_dir = "/path/to/NAS/Notability"
 state_dir = "./state"
-whisper_model = "./ggml-large-v3.bin"
 listen = "127.0.0.1:18765"
 backup_user = "notability"
 
 ffmpeg = "/opt/homebrew/bin/ffmpeg"
-whisper_cli = "/opt/homebrew/bin/whisper-cli"
-language = "auto"
 reconcile_seconds = 300
 settle_seconds = 3
 max_note_mib = 2048
 
-# vad_model = "./ggml-silero-v6.2.0.bin"

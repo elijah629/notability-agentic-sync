@@ -214,7 +214,6 @@ mod tests {
         let config = Config::new(
             root.clone(),
             state.clone(),
-            root.join("model"),
             crate::config::listen(),
             "writer".into(),
         );

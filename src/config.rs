@@ -19,14 +19,19 @@ pub struct Config {
     #[serde(rename = "library_user", default, skip_serializing)]
     _retired_library_user: Option<String>,
     pub state_dir: PathBuf,
-    pub whisper_model: PathBuf,
+    #[serde(default = "parakeet")]
+    pub parakeet_cli: PathBuf,
     #[serde(default = "ffmpeg")]
     pub ffmpeg: PathBuf,
-    #[serde(default = "whisper")]
-    pub whisper_cli: PathBuf,
-    #[serde(default = "auto")]
-    pub language: String,
-    pub vad_model: Option<PathBuf>,
+    // Read legacy configurations without using any Whisper settings.
+    #[serde(rename = "whisper_model", default, skip_serializing)]
+    _retired_whisper_model: Option<PathBuf>,
+    #[serde(rename = "whisper_cli", default, skip_serializing)]
+    _retired_whisper_cli: Option<PathBuf>,
+    #[serde(rename = "language", default, skip_serializing)]
+    _retired_language: Option<String>,
+    #[serde(rename = "vad_model", default, skip_serializing)]
+    _retired_vad_model: Option<PathBuf>,
     #[serde(default = "interval")]
     pub reconcile_seconds: u64,
     #[serde(default = "settle")]
@@ -38,11 +43,9 @@ pub struct Config {
 fn ffmpeg() -> PathBuf {
     "/opt/homebrew/bin/ffmpeg".into()
 }
-fn whisper() -> PathBuf {
-    "/opt/homebrew/bin/whisper-cli".into()
-}
-fn auto() -> String {
-    "auto".into()
+fn parakeet() -> PathBuf {
+    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+        .join(".local/bin/notability-parakeet")
 }
 fn interval() -> u64 {
     300
@@ -75,12 +78,9 @@ impl Config {
         for item in [
             &mut result.root_dir,
             &mut result.state_dir,
-            &mut result.whisper_model,
             &mut result.ffmpeg,
-            &mut result.whisper_cli,
+            &mut result.parakeet_cli,
         ]
-        .into_iter()
-        .chain(result.vad_model.iter_mut())
         {
             if item.is_relative() {
                 *item = base.join(&item);
@@ -97,15 +97,6 @@ impl Config {
         ensure!(
             (1..=8192).contains(&result.max_note_mib),
             "max_note_mib must be 1 through 8192"
-        );
-        ensure!(
-            result.language == "auto"
-                || (2..=3).contains(&result.language.len())
-                    && result
-                        .language
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase()),
-            "language must be auto or a Whisper language code"
         );
         result.validate_user()?;
         ensure!(
@@ -130,21 +121,21 @@ impl Config {
     pub fn new(
         root_dir: PathBuf,
         state_dir: PathBuf,
-        whisper_model: PathBuf,
         listen: SocketAddr,
         backup_user: String,
     ) -> Self {
         Self {
             root_dir,
             state_dir,
-            whisper_model,
             listen,
             backup_user,
             _retired_library_user: None,
             ffmpeg: ffmpeg(),
-            whisper_cli: whisper(),
-            language: auto(),
-            vad_model: None,
+            parakeet_cli: parakeet(),
+            _retired_whisper_model: None,
+            _retired_whisper_cli: None,
+            _retired_language: None,
+            _retired_vad_model: None,
             reconcile_seconds: interval(),
             settle_seconds: settle(),
             max_note_mib: max_note(),

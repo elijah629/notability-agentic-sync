@@ -80,27 +80,24 @@ class TestArchive(unittest.TestCase):
         ffmpeg = self.root / "ffmpeg"
         ffmpeg.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then exit 0; fi\nfor target do :; done\ntouch "$target"\n')
         ffmpeg.chmod(0o700)
-        whisper = self.root / "whisper"
-        model = self.root / "model"
-        model.write_bytes(b"test stub")
+        parakeet = self.root / "parakeet"
         result = json.dumps({
             "result": {"language": "en"},
             "transcription": [{"offsets": {"from": 1000, "to": 1500}, "text": "Decoded [test] speech."}],
         })
-        whisper.write_text(f'''#!/bin/sh
-if [ "$1" = "--help" ]; then echo output-json; exit 0; fi
+        parakeet.write_text(f'''#!/bin/sh
+if [ "$1" = "--version" ]; then echo parakeet-test; exit 0; fi
 for target do :; done
 echo hit >> "{self.calls}"
-cat > "$target.json" <<'JSON'
+cat > "$target" <<'JSON'
 {result}
 JSON
 ''')
-        whisper.chmod(0o700)
+        parakeet.chmod(0o700)
         self.config.write_text('''root_dir = "."
 state_dir = "state"
-whisper_model = "model"
 ffmpeg = "ffmpeg"
-whisper_cli = "whisper"
+parakeet_cli = "parakeet"
 reconcile_seconds = 120
 settle_seconds = 1
 ''')

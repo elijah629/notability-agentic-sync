@@ -32,8 +32,6 @@ enum Action {
     /// Create Raw and Processed, generate the backup account and store its password in Keychain.
     Setup {
         root: PathBuf,
-        #[arg(long)]
-        model: Option<PathBuf>,
         #[arg(long, default_value_t = config::listen())]
         listen: std::net::SocketAddr,
         #[arg(long, default_value_t = config::backup_user())]
@@ -77,12 +75,11 @@ fn run(cli: Cli) -> Result<()> {
     }
     if let Action::Setup {
         root,
-        model,
         listen,
         username,
     } = cli.command
     {
-        return credentials::setup(&cli.config, root, model, listen, username);
+        return credentials::setup(&cli.config, root, listen, username);
     }
     let config = Config::read(&cli.config)?;
     if let Action::Credentials { copy } = cli.command {

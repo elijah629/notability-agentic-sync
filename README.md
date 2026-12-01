@@ -1,6 +1,6 @@
 # Notability Agentic Sync
 
-One macOS background service accepts native Notability backups from an iPad, renders annotated PDFs, and transcribes embedded recordings locally with Whisper large-v3. It writes the finished archive to a local folder. The processor reads the local backup folder directly and wakes after uploads or filesystem changes.
+One macOS background service accepts native Notability backups from an iPad, renders annotated PDFs, and transcribes embedded recordings locally with Parakeet TDT v3 (CoreML). It writes the finished archive to a local folder. The processor reads the local backup folder directly and wakes after uploads or filesystem changes.
 
 ```text
 Notability/
@@ -18,24 +18,17 @@ Notability/
 Use a versioned GitHub release or build from the Git repository with stable Rust and the Xcode Command Line Tools. The service runs from its installed binary. A source checkout is optional.
 
 ```sh
-brew install ffmpeg whisper-cpp
+brew install ffmpeg
 cargo build --release --locked
+swift build --package-path parakeet -c release --product notability-parakeet
+install -d "$HOME/.local/bin"
+install -m 755 "$(swift build --package-path parakeet -c release --show-bin-path)/notability-parakeet" "$HOME/.local/bin/notability-parakeet"
+"$HOME/.local/bin/notability-parakeet" --prepare
 scripts/install-local.sh ./target/release/notability-agentic-sync
 app="$HOME/.local/bin/notability-agentic-sync"
 ```
 
-Download and verify the full Whisper model. Place it outside the note directory so it stays private.
-
-```sh
-support="$HOME/Library/Application Support/Notability Agentic Sync"
-mkdir -p -m 700 "$support"
-curl --fail --location \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/362722b/ggml-large-v3.bin \
-  --output "$support/ggml-large-v3.bin"
-printf '%s  %s\n' \
-  64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2 \
-  "$support/ggml-large-v3.bin" | shasum -a 256 -c
-```
+Parakeet model files are downloaded and cached locally by the pinned FluidAudio SDK. No Whisper fallback is used.
 
 ## Upgrade from GitHub Releases
 
@@ -51,7 +44,7 @@ The updater downloads the latest release, checks its checksum, installs the
 binary using the versioned installer, refreshes the optional installed Drive
 helper and restarts the note service if loaded. It preserves existing
 configuration, credentials, notes and processing state. Initial setup and
-runtime tools (Whisper, FFmpeg and the model) are still required on the Mac.
+runtime tools (FFmpeg and the cached Parakeet model) are still required on the Mac.
 
 To use the updater without a source checkout, download the script once from
 the repository and save it locally. Inspect it before running it.
@@ -79,7 +72,7 @@ launchctl bootstrap "gui/$(id -u)" "$agent"
 "$app" status
 ```
 
-Run `"$app" run --once` to process a settled scan without starting the server. Use `retry "Subject/Example.note"` to queue a named note again or `retry` to clear failed jobs. The worker checks for changes after uploads and filesystem notifications. Its five-minute reconciliation interval covers missed events and reconnects. At idle, the worker waits and holds no Whisper model in memory. It runs one note job at a time, reuses transcripts for identical audio, and publishes finished files atomically. Older PDF revisions are kept. The private state directory stores logs and the SQLite transcript cache.
+Run `"$app" run --once` to process a settled scan without starting the server. Use `retry "Subject/Example.note"` to queue a named note again or `retry` to clear failed jobs. The worker checks for changes after uploads and filesystem notifications. Its five-minute reconciliation interval covers missed events and reconnects. At idle, the worker waits and holds no ASR model in memory. It runs one note job at a time, reuses transcripts for identical audio, and publishes finished files atomically. Older PDF revisions are kept. The private state directory stores logs and the SQLite transcript cache.
 
 To upgrade, verify the new release checksum, run the installer with the extracted executable, then run `launchctl kickstart -k "gui/$(id -u)/local.homelab.notability-agentic-sync"`. Installed versions live under `~/.local/opt/notability-agentic-sync/releases/`.
 
@@ -129,4 +122,4 @@ cargo build --locked
 python3 tests/folder_integration.py
 ```
 
-Format research and dependencies are documented by [Notability](https://support.gingerlabs.com/en-us/articles/16300164-backing-up-notes-outside-of-notability-cloud), [Inkterop](https://cable729.github.io/inkterop/docs/formats/notability/), the [native converter research](https://github.com/nokcha0/Notability-notes-converter), and [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+Format research and dependencies are documented by [Notability](https://support.gingerlabs.com/en-us/articles/16300164-backing-up-notes-outside-of-notability-cloud), [Inkterop](https://cable729.github.io/inkterop/docs/formats/notability/), the [native converter research](https://github.com/nokcha0/Notability-notes-converter), and [FluidAudio](https://github.com/FluidInference/FluidAudio).

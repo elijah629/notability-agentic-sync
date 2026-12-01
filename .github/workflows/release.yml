@@ -32,13 +32,19 @@ jobs:
         run: |
           cargo test --workspace --locked
           python3 -m py_compile scripts/drive-sync.py
+          cargo build --locked
+          python3 tests/folder_integration.py
       - name: Build and package
         run: |
           cargo build --release --locked
+          swift build --package-path parakeet -c release --product notability-parakeet
           mkdir -p dist/package
+          install -m 755 "$(swift build --package-path parakeet -c release --show-bin-path)/notability-parakeet" dist/package/
+          dist/package/notability-parakeet --version
           install -m 755 target/release/notability-agentic-sync dist/package/
           install -m 755 scripts/install-local.sh dist/package/
           install -m 755 scripts/drive-sync.py dist/package/
+          install -m 755 scripts/update-from-release.sh dist/package/
           file dist/package/notability-agentic-sync
           dist/package/notability-agentic-sync --version
           tar -czf dist/notability-agentic-sync-macos-arm64.tar.gz -C dist/package .

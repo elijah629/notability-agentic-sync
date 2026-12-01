@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{config::Config, state::State};
 
-const ENGINE_REVISION: &str = "whisper-json-pcm16-beam5-v1";
+const ENGINE_REVISION: &str = "parakeet-tdt-v3-fluidaudio-0.15.4-chunk60-v1";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Transcript {
@@ -41,7 +41,7 @@ struct Offsets {
 }
 
 pub struct ModelIdentity {
-    stamp: (u64, SystemTime, u64, SystemTime, Option<(u64, SystemTime)>),
+    stamp: (u64, SystemTime),
     fingerprint: String,
 }
 
@@ -78,36 +78,14 @@ impl Write for DigestWriter<'_> {
 }
 
 fn fingerprint(config: &Config, current: &mut Option<ModelIdentity>) -> Result<String> {
-    let (model_size, model_modified) = stamp(&config.whisper_model)?;
-    let (exe_size, exe_modified) = stamp(&config.whisper_cli)?;
-    let vad_stamp = config.vad_model.as_deref().map(stamp).transpose()?;
-    let metadata = (
-        model_size,
-        model_modified,
-        exe_size,
-        exe_modified,
-        vad_stamp,
-    );
+    let metadata = stamp(&config.parakeet_cli)?;
     if let Some(current) = current.as_ref()
         && current.stamp == metadata
     {
         return Ok(current.fingerprint.clone());
     }
-    let model = hash_file(&config.whisper_model)?;
-    let binary = hash_file(&config.whisper_cli)?;
-    let vad = config
-        .vad_model
-        .as_deref()
-        .map(hash_file)
-        .transpose()?
-        .unwrap_or_default();
-    let fingerprint = hash_bytes(
-        format!(
-            "{ENGINE_REVISION}:{model}:{binary}:{vad}:{}",
-            config.language
-        )
-        .as_bytes(),
-    );
+    let binary = hash_file(&config.parakeet_cli)?;
+    let fingerprint = hash_bytes(format!("{ENGINE_REVISION}:{binary}").as_bytes());
     *current = Some(ModelIdentity {
         stamp: metadata,
         fingerprint: fingerprint.clone(),
@@ -140,38 +118,59 @@ fn run_local(command: &mut Command, name: &str, scratch: &Path) -> Result<()> {
 pub fn doctor(config: &Config) -> Result<()> {
     for (path, name, argument) in [
         (&config.ffmpeg, "FFmpeg", "-version"),
-        (&config.whisper_cli, "whisper-cli", "--help"),
+        (&config.parakeet_cli, "notability-parakeet", "--version"),
     ] {
         let output = Command::new(path)
             .arg(argument)
             .output()
             .with_context(|| format!("Start {name}"))?;
-        let valid = if name == "FFmpeg" {
-            output.status.success()
-        } else {
-            [output.stdout, output.stderr]
-                .iter()
-                .any(|output| String::from_utf8_lossy(output).contains("output-json"))
-        };
+        let valid = output.status.success();
         ensure!(valid, "{name} failed its command-line check");
     }
-    stamp(&config.whisper_model)?;
-    if let Some(vad) = &config.vad_model {
-        stamp(vad)?;
-    }
+    stamp(&config.parakeet_cli)?;
     Ok(())
 }
 
 fn decode(json: &str) -> Result<Transcript> {
-    let transcript: Transcript = serde_json::from_str(json).context("Read whisper.cpp JSON")?;
+    let transcript: Transcript = serde_json::from_str(json).context("Read Parakeet JSON")?;
     ensure!(
         transcript
             .transcription
             .iter()
             .all(|segment| segment.offsets.from <= segment.offsets.to),
-        "whisper.cpp returned invalid timestamp ranges"
+        "Parakeet returned invalid timestamp ranges"
     );
+    validate_repetition(&transcript)?;
     Ok(transcript)
+}
+
+// Catch catastrophic repeated phrases without rejecting ordinary repeated words.
+fn validate_repetition(transcript: &Transcript) -> Result<()> {
+    let mut previous = String::new();
+    let mut streak = 0;
+    for segment in &transcript.transcription {
+        let words: Vec<String> = segment.text.split_whitespace()
+            .map(|word| word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let normalized = words.join(" ");
+        if words.len() >= 3 && normalized == previous {
+            streak += 1;
+            ensure!(streak < 5, "Repeated ASR segments detected");
+        } else {
+            streak = 1;
+        }
+        previous = normalized;
+        for width in 1..=12 {
+            if words.len() < width * 8 { break; }
+            for window in words.windows(width * 8) {
+                if window.chunks_exact(width).all(|part| part == &window[..width]) {
+                    anyhow::bail!("Repeated ASR phrase detected");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn transcribe(
@@ -216,21 +215,14 @@ pub fn transcribe(
         "FFmpeg",
         files.path(),
     )?;
-    let stem = files.path().join("transcript");
-    let mut whisper = Command::new(&config.whisper_cli);
-    whisper
-        .arg("-m")
-        .arg(&config.whisper_model)
-        .arg("-f")
-        .arg(&wav)
-        .args(["-l", &config.language, "-bs", "5", "-oj", "-np", "-of"])
-        .arg(&stem);
-    if let Some(vad) = &config.vad_model {
-        whisper.args(["--vad", "--vad-model"]).arg(vad);
-    }
-    run_local(&mut whisper, "whisper.cpp", files.path())?;
-    let json = fs::read_to_string(stem.with_extension("json"))
-        .context("whisper.cpp did not produce a transcript")?;
+    let output = files.path().join("transcript.json");
+    run_local(
+        Command::new(&config.parakeet_cli).arg(&wav).arg(&output),
+        "Parakeet TDT v3",
+        files.path(),
+    )?;
+    let json = fs::read_to_string(&output)
+        .context("Parakeet did not produce a transcript")?;
     let transcript = decode(&json)?;
     state.save_transcript(&key, &serde_json::to_string(&transcript)?)?;
     Ok(transcript)
@@ -282,5 +274,33 @@ impl Transcript {
             body.push_str("No speech was detected.\n");
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_repeated_phrases_and_segments() {
+        let segment = |text: &str| Segment {
+            offsets: Offsets { from: 0, to: 1000 },
+            text: text.into(),
+        };
+        let transcript = Transcript {
+            result: None,
+            transcription: (0..8).map(|_| segment("I'm going to ask you a question.")).collect(),
+        };
+        assert!(validate_repetition(&transcript).is_err());
+        let transcript = Transcript {
+            result: None,
+            transcription: vec![segment(&"one two three ".repeat(8))],
+        };
+        assert!(validate_repetition(&transcript).is_err());
+        let transcript = Transcript {
+            result: None,
+            transcription: vec![segment("This is a test. This is a test.")],
+        };
+        assert!(validate_repetition(&transcript).is_ok());
     }
 }

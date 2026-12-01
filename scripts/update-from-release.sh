@@ -8,14 +8,22 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-tag=$(gh release view --repo "$repo" --json tagName --jq .tagName)
+tag=${NOTABILITY_RELEASE_TAG:-$(gh release view --repo "$repo" --json tagName --jq .tagName)}
 gh release download "$tag" --repo "$repo" --dir "$tmp" \
     --pattern notability-agentic-sync-macos-arm64.tar.gz --pattern SHA256SUMS
 cd "$tmp"
 shasum -a 256 -c SHA256SUMS
 mkdir package
 tar -xzf notability-agentic-sync-macos-arm64.tar.gz -C package
+# Verify the new engine can initialize before replacing the active executable.
+test -x package/notability-parakeet
+package/notability-parakeet --prepare
+install -d "$HOME/.local/bin"
+stage=$(mktemp "$HOME/.local/bin/.notability-parakeet.XXXXXXXX")
+install -m 755 package/notability-parakeet "$stage"
+mv -f "$stage" "$HOME/.local/bin/notability-parakeet"
 sh package/install-local.sh package/notability-agentic-sync
+install -m 755 package/update-from-release.sh "$HOME/.local/bin/notability-update"
 # Update the optional independent Drive helper without changing its arguments.
 helper="$HOME/.local/bin/notability-drive-sync.py"
 if [ -f "$helper" ]; then
@@ -31,3 +39,43 @@ else
     echo "Note service is not loaded; start it from the graphical login session." >&2
 fi
 "$HOME/.local/bin/notability-agentic-sync" --version
+
+if [ "${NOTABILITY_WAIT_AND_SYNC:-0}" = 1 ]; then
+    app="$HOME/.local/bin/notability-agentic-sync"
+    # Allow the GUI LaunchAgent to reprocess existing notes while keeping WebDAV available.
+    attempts=0
+    while :; do
+        status=$("$app" status)
+        printf '%s\n' "$status"
+        if ! printf '%s\n' "$status" | head -n 1 | grep -q '0 with errors'; then
+            echo "Processing reported an error; inspect status before uploading." >&2
+            exit 1
+        fi
+        if printf '%s\n' "$status" | head -n 1 | grep -q ', 0 pending$'; then
+            # The old state initially reports zero until the new worker's first scan.
+            # Ensure it has observed the new pipeline revision before leaving the loop.
+            if [ "$attempts" -ge 2 ]; then break; fi
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 1440 ]; then
+            echo "Processing is still pending; the service remains active." >&2
+            exit 1
+        fi
+        sleep 15
+    done
+    agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
+    if [ -f "$agent" ]; then
+        # Invoke with saved arguments under the interactive terminal's permissions.
+        # Do not read or modify the user's cloud credentials.
+        /usr/bin/python3 - "$agent" <<'PY'
+import plistlib, subprocess, sys
+with open(sys.argv[1], "rb") as f:
+    args = plistlib.load(f)["ProgramArguments"]
+subprocess.run(args, check=True)
+PY
+        launchctl kickstart -k "$domain/local.homelab.notability-drive-sync" || true
+    else
+        echo "Drive synchronization agent is not installed." >&2
+        exit 1
+    fi
+fi

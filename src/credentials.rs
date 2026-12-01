@@ -75,7 +75,6 @@ fn password() -> Result<String> {
 pub fn setup(
     file: &Path,
     root: PathBuf,
-    model: Option<PathBuf>,
     listen: std::net::SocketAddr,
     username: String,
 ) -> Result<()> {
@@ -94,11 +93,7 @@ pub fn setup(
     std::fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
     let state = support.join("state");
-    let model = match model {
-        Some(model) => std::path::absolute(model)?,
-        None => support.join("ggml-large-v3.bin"),
-    };
-    let config = Config::new(root, state, model, listen, username);
+    let config = Config::new(root, state, listen, username);
     config.validate_user()?;
     for dir in [config.source_dir(), config.processed_dir()] {
         match fs::DirBuilder::new().recursive(false).create(&dir) {
