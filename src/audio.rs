@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{config::Config, state::State};
 
-const ENGINE_REVISION: &str = "parakeet-tdt-v3-fluidaudio-0.15.4-chunk60-v1";
+const ENGINE_REVISION: &str = "parakeet-tdt-v3-fluidaudio-0.15.4-vocab-timings-v2";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Transcript {
@@ -179,10 +179,18 @@ pub fn transcribe(
     model: &mut Option<ModelIdentity>,
     recording: &Recording,
     scratch: &Path,
+    note_context: &str,
 ) -> Result<Transcript> {
     let audio = hash_file(&recording.path)?;
     let fingerprint = fingerprint(config, model)?;
-    let key = format!("{fingerprint}:{audio}");
+    let vocabulary_file = config.state_dir.join("vocabulary.txt");
+    let vocabulary = match fs::read(&vocabulary_file) {
+        Ok(bytes) => hash_bytes(&bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let context = hash_bytes(note_context.as_bytes());
+    let key = format!("{fingerprint}:{audio}:{context}:{vocabulary}");
     if let Some(cached) = state.lookup_transcript(&key)? {
         return decode(&cached);
     }
@@ -217,7 +225,10 @@ pub fn transcribe(
     )?;
     let output = files.path().join("transcript.json");
     run_local(
-        Command::new(&config.parakeet_cli).arg(&wav).arg(&output),
+        Command::new(&config.parakeet_cli)
+            .arg(&wav).arg(&output)
+            .env("NOTABILITY_VOCABULARY_CONTEXT", note_context)
+            .env("NOTABILITY_VOCABULARY_FILE", &vocabulary_file),
         "Parakeet TDT v3",
         files.path(),
     )?;

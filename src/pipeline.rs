@@ -17,7 +17,7 @@ use crate::{
     state::{State, now},
 };
 
-pub const PIPELINE_REVISION: &str = "3";
+pub const PIPELINE_REVISION: &str = "4";
 
 pub struct Worker<'a> {
     config: &'a Config,
@@ -195,6 +195,7 @@ impl<'a> Worker<'a> {
                     &mut self.model,
                     recording,
                     scratch.path(),
+                    path,
                 )
                 .with_context(|| format!("Transcribe recording {}", index + 1))?
                 .markdown(),

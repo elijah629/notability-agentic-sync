@@ -68,9 +68,9 @@ test -x package/notability-parakeet
 package/notability-parakeet --prepare
 # Exercise actual inference before installing the new release.
 if [ "${NOTABILITY_WAIT_AND_SYNC:-0}" = 1 ]; then
-    /usr/bin/say -o "$tmp/check.aiff" "This is a transcription test."
+    /usr/bin/say -o "$tmp/check.aiff" "Dick Prosser is a character in Child by Tiger. This is a transcription test."
     /opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -nostdin -i "$tmp/check.aiff" -ar 16000 -ac 1 -c:a pcm_s16le "$tmp/check.wav"
-    package/notability-parakeet "$tmp/check.wav" "$tmp/check.json"
+    NOTABILITY_VOCABULARY_CONTEXT="Child by Tiger" package/notability-parakeet "$tmp/check.wav" "$tmp/check.json"
     /usr/bin/python3 -c 'import json,sys; assert any(s["text"].strip() for s in json.load(open(sys.argv[1]))["transcription"]), "Parakeet smoke test returned no speech"' "$tmp/check.json"
 fi
 install -d "$HOME/.local/bin"

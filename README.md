@@ -123,3 +123,7 @@ python3 tests/folder_integration.py
 ```
 
 Format research and dependencies are documented by [Notability](https://support.gingerlabs.com/en-us/articles/16300164-backing-up-notes-outside-of-notability-cloud), [Inkterop](https://cable729.github.io/inkterop/docs/formats/notability/), the [native converter research](https://github.com/nokcha0/Notability-notes-converter), and [FluidAudio](https://github.com/FluidInference/FluidAudio).
+
+## Transcription vocabulary
+
+The local Parakeet adapter groups token timings into short, sentence-like segments. It uses a separate local CTC keyword spotter for conservative acoustic vocabulary rescoring on selected academic subjects and titles; this is not a fallback transcription engine. Add optional terms, one per line (or `Canonical term: alias one, alias two`), to `vocabulary.txt` inside the configured state directory. Changes affect new transcriptions and explicit note retries. To refresh an existing note after editing the vocabulary, use `notability-agentic-sync retry --help` for the path syntax. The original audio remains unchanged.
