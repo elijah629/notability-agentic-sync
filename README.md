@@ -1,70 +1,78 @@
-# Notability WebDAV
+# Notability Agentic Sync
 
-A Rust background service for Apple Silicon Macs. It reads native Notability backups over WebDAV, reconstructs annotated PDFs, and uses Whisper large-v3 to produce local timestamped transcripts. It runs under `launchd` while the Mac is logged in.
+One macOS background service accepts native Notability backups from an iPad, renders annotated PDFs, and transcribes embedded recordings locally with Whisper large-v3. It serves the archive through a separate read-only WebDAV account. The processor reads the local backup folder directly and wakes after uploads or filesystem changes.
 
-## Share layout
+```text
+Notability/
+├── Raw/
+│   └── Subject/Example.note
+└── Processed/
+    ├── index.md
+    └── Subject/Example.note/
+        ├── note.md
+        └── note-<revision>.pdf
+```
 
-Use a single share with two folders. On a fresh setup, point Notability's native WebDAV backup at `Originals/`. If your backups already live in `Backups/Notability/`, use the WebDAV URL for `Backups/` and set `originals_dir = "Notability"`. The app writes `Library/` alongside that backup folder. It mirrors subjects in the library and puts each note in its own directory.
+## Install on Apple Silicon
 
-Start at `Library/index.md`. Each note entry links to its current rendered PDF and native backup. Recordings have separate sections with segment timestamps. An agent needs a WebDAV client or connector with read access to the note folders. Scope its account to the backup folder and `Library/`. The service account needs read access to the backups and write access to `Library/`. The WebDAV server must support `PROPFIND`, `MKCOL`, `PUT`, `MOVE`, and `DELETE` for staged files.
-
-## Setup
-
-Install the Xcode Command Line Tools, current stable Rust, Homebrew, FFmpeg, and whisper.cpp. Set aside about 3.1 GB for the full model.
+Use a versioned GitHub release or build from the Git repository with stable Rust and the Xcode Command Line Tools. The service runs from its installed binary. A source checkout is optional.
 
 ```sh
 brew install ffmpeg whisper-cpp
 cargo build --release --locked
-cp config.example.toml config.local.toml
-
-curl --fail --location \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/362722b/ggml-large-v3.bin \
-  --output ggml-large-v3.bin
-printf '%s  %s\n' \
-  64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2 \
-  ggml-large-v3.bin | shasum -a 256 -c
+scripts/install-local.sh ./target/release/notability-agentic-sync
+app="$HOME/.local/bin/notability-agentic-sync"
 ```
 
-Edit `config.local.toml` with the WebDAV share URL, backup directory, and local model path. Paths are relative to the config file unless absolute. Set `webdav_user` for HTTP Basic authentication. The password prompt stores the credential in the login Keychain. HTTPS is the default. For a private server with a custom CA, set `webdav_ca_pem` to the CA certificate.
+Download and verify the full Whisper model. Place it outside the note directory so it stays private.
 
 ```sh
-app="$PWD/target/release/notability-webdav"
-"$app" set-password              # Only if webdav_user is set
-"$app" doctor
-"$app" render /path/to/sample.note /path/to/preview.pdf
-"$app" run --once
-"$app" status
+support="$HOME/Library/Application Support/Notability Agentic Sync"
+mkdir -p -m 700 "$support"
+curl --fail --location \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/362722b/ggml-large-v3.bin \
+  --output "$support/ggml-large-v3.bin"
+printf '%s  %s\n' \
+  64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2 \
+  "$support/ggml-large-v3.bin" | shasum -a 256 -c
 ```
 
-Compare a representative preview to a PDF exported from Notability, including notes that combine imported PDFs, handwriting and recordings. `run --once` makes two source scans to allow new uploads to settle, then processes the backlog. Nightly backups and later changes are detected on the next settled scan. Unchanged recordings reuse cached transcripts. Markdown and PDFs are published after the complete job succeeds. Previously published entries stay available when a newer revision fails.
+## Configure and run
 
-## Run at login
+```sh
+"$app" setup /path/to/NAS/Notability
+"$app" doctor
+"$app" credentials --copy
+"$app" credentials --library --copy
+```
 
-Choose stable paths for the binary and config before generating the service file. A running service uses the same config when it restarts.
+Setup creates `Raw/` and `Processed/`, generates independent passwords for `notability` and `notability-reader`, and stores them in the login Keychain. Change paths, the listen port, the language, and timing settings in `~/Library/Application Support/Notability Agentic Sync/config.toml`. Use `--config` to choose a different configuration. Passwords stay out of the TOML file. Only use the reader password for agents.
+
+- Configure Notability's third-party backup to use its native export format and the HTTPS base URL of the server. The base URL maps to `Raw/`.
+- Give agents the same server's `/library/` URL and the reader account. Start at `/library/Processed/index.md` for links to PDFs, native files, and timestamped Markdown.
+- The service binds to loopback. Use an existing private HTTPS reverse proxy, such as Tailscale Serve, for the iPad or other devices. Forward the base URL and `/library/` paths to the app.
 
 ```sh
 mkdir -p "$HOME/Library/LaunchAgents"
-agent="$HOME/Library/LaunchAgents/com.notability-webdav.worker.plist"
-"$app" launch-agent "$agent"
+agent="$HOME/Library/LaunchAgents/local.homelab.notability-agentic-sync.plist"
+"$app" launch-agent "$agent" --executable "$app"
 plutil -lint "$agent"
 launchctl bootstrap "gui/$(id -u)" "$agent"
-launchctl print "gui/$(id -u)/com.notability-webdav.worker"
+"$app" status
 ```
 
-Use `status` to see failed jobs and `retry` to clear their retry delays. `retry "Originals/Subject/Example.note"` queues a specific note for rebuilding. To stop the service, run `launchctl bootout "gui/$(id -u)/com.notability-webdav.worker"`. Service logs and the SQLite transcript cache live in the configured private state directory.
+Run `"$app" run --once` to process a settled scan without starting the server. Use `retry "Subject/Example.note"` to queue a named note again or `retry` to clear failed jobs. The worker checks for changes after uploads and filesystem notifications. Its five-minute reconciliation interval covers missed events and reconnects. At idle, the worker waits and holds no Whisper model in memory. It runs one note job at a time, reuses transcripts for identical audio, and publishes finished files atomically. Older PDF revisions are kept. The private state directory stores logs and the SQLite transcript cache.
 
-## Format coverage
+To upgrade, verify the new release checksum, run the installer with the extracted executable, then run `launchctl kickstart -k "gui/$(id -u)/local.homelab.notability-agentic-sync"`. Installed versions live under `~/.local/opt/notability-agentic-sync/releases/`.
 
-The renderer uses native drawing data in legacy ZIP-based `.note` files and modern ZIP-based `.ntb` files. A bundled PDF provides the background for mapped pages. The renderer draws the overlaid ink, shapes, text, images and supported equations separately, using Quartz and Core Text. Exact font metrics, paper templates and some pen effects may differ from Notability. The app reports format and page-mapping errors in `status`. Keeping native backups makes it possible to recover the complete original.
+## Renderer and tests
 
-See the [Notability backup documentation](https://support.gingerlabs.com/en-us/articles/16300164-backing-up-notes-outside-of-notability-cloud), [legacy format notes](https://github.com/lh/notability-to-pdf/blob/main/docs/NOTABILITY_FORMAT.md), [native converter format notes](https://github.com/nokcha0/Notability-notes-converter), [Inkterop's NTB format notes](https://cable729.github.io/inkterop/docs/formats/notability/), and [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
-
-## Development
+The Rust renderer handles native `.note` and `.ntb` bundles. It composites handwritten ink, text, media, and shapes above mapped imported PDF pages. Fonts, templates, and some pen effects can differ from Notability. Unsupported visible content and ambiguous page mappings appear in `status`, with the previous published entry preserved.
 
 ```sh
 cargo test --workspace --locked
 cargo build --locked
-python3 tests/webdav_integration.py
+python3 tests/folder_integration.py
 ```
 
-The integration test builds synthetic notes and verifies backup discovery, PDF rendering, Markdown links, revision updates, recording cache reuse, and upload recovery against a loopback WebDAV server.
+Format research and dependencies are documented by [Notability](https://support.gingerlabs.com/en-us/articles/16300164-backing-up-notes-outside-of-notability-cloud), [Inkterop](https://cable729.github.io/inkterop/docs/formats/notability/), the [native converter research](https://github.com/nokcha0/Notability-notes-converter), and [whisper.cpp](https://github.com/ggml-org/whisper.cpp).

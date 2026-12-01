@@ -1,120 +1,175 @@
 use std::{
     fs::{self, File},
-    io::{Read, Write},
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Body;
+use notify::{Event, EventKind, RecursiveMode, Watcher};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::{
     audio::{self, ModelIdentity, hash_bytes, hash_file},
     config::Config,
-    dav::{Dav, Remote, Resource},
+    folders::{Folders, Resource},
     state::{State, now},
 };
 
-const PIPELINE_REVISION: &str = "1";
+const PIPELINE_REVISION: &str = "2";
 
 pub struct Worker<'a> {
     config: &'a Config,
-    dav: Dav,
+    folders: Folders,
     state: State,
-    originals: Remote,
     model: Option<ModelIdentity>,
 }
 
+pub struct Scan {
+    pub errors: usize,
+    pub next: Option<i64>,
+}
+
 impl<'a> Worker<'a> {
-    pub fn open(config: &'a Config, state: State) -> Result<Self> {
-        Ok(Self {
+    pub fn new(config: &'a Config, folders: Folders, state: State) -> Self {
+        Self {
             config,
-            dav: config.dav()?,
+            folders,
             state,
-            originals: config.originals()?,
             model: None,
-        })
+        }
     }
 
-    pub fn scan(&mut self) -> Result<usize> {
-        let files = discover(&self.dav, &self.originals)?;
+    pub fn scan(&mut self) -> Result<Scan> {
+        let files = self.folders.discover()?;
         let observations: Vec<_> = files
             .iter()
-            .map(|entry| {
-                (
-                    entry.path.display(),
-                    stamp(entry).unwrap_or_else(|| format!("unvalidated:{:?}", entry.revision)),
-                )
-            })
+            .map(|entry| (entry.relative.to_string_lossy().into_owned(), stamp(entry)))
             .collect();
         let scan_at = now();
         self.state.observe(&observations, scan_at)?;
-        let mut errors = 0;
+        let mut result = Scan {
+            errors: 0,
+            next: None,
+        };
         for entry in &files {
-            let path = entry.path.display();
-            let note = self.state.note(&path)?;
+            let path = entry.relative.to_str().context("Unsupported note path")?;
             let stamp = stamp(entry);
-            if scan_at.saturating_sub(note.observed_since) < self.config.settle_seconds as i64
-                || scan_at < note.retry_at
-                || (note.published.is_some() && stamp.is_some() && stamp == note.observed)
-            {
+            let note = self.state.note(path)?;
+            let (directory, _) = library_note(&entry.relative);
+            let destination = self.folders.processed.join(directory);
+            let published = note.published.as_deref().is_some_and(|pdf| {
+                destination.join(pdf).is_file() && destination.join("note.md").is_file()
+            });
+            if published && note.observed.as_deref() == Some(&stamp) {
                 continue;
             }
-            if let Err(error) = self.process(entry, note.source.as_deref(), stamp.as_deref()) {
+            let ready =
+                (note.observed_since + self.config.settle_seconds as i64).max(note.retry_at);
+            if scan_at < ready {
+                result.add_deadline(ready);
+                continue;
+            }
+            if let Err(error) =
+                self.process(entry, note.source.as_deref().filter(|_| published), &stamp)
+            {
                 let report = format!("{error:#}");
-                // Keep the full failure in local status. The daemon log contains no note titles or speech.
-                self.state
-                    .failure(&path, note.failures.saturating_add(1), &report)?;
+                result.add_deadline(self.state.failure(
+                    path,
+                    note.failures.saturating_add(1),
+                    &report,
+                )?);
                 eprintln!("A note job failed. See status for details.");
-                errors += 1;
+                result.errors += 1;
             }
         }
         self.publish_index()?;
-        Ok(errors)
+        Ok(result)
     }
 
-    fn process(
-        &mut self,
-        entry: &Resource,
-        previous: Option<&str>,
-        stamp: Option<&str>,
-    ) -> Result<()> {
+    pub fn watch(&mut self, tx: SyncSender<()>, rx: Receiver<()>) -> Result<()> {
+        let mut watcher = notify::recommended_watcher(move |event| notify_change(event, &tx))?;
+        let mut watched = false;
+        let mut watch_warning = false;
+        loop {
+            // Retry the watch after an outage. The scheduled scan also covers dropped mount events.
+            if !watched && self.folders.source.is_dir() {
+                match watcher.watch(&self.folders.source, RecursiveMode::Recursive) {
+                    Ok(()) => {
+                        watched = true;
+                        watch_warning = false;
+                    }
+                    Err(error) if !watch_warning => {
+                        eprintln!(
+                            "Filesystem notifications unavailable. Using periodic reconciliation: {error}"
+                        );
+                        watch_warning = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            let next = match self.scan() {
+                Ok(scan) => scan.next,
+                Err(error) => {
+                    eprintln!("Folder scan failed: {error:#}");
+                    if watched {
+                        let _ = watcher.unwatch(&self.folders.source);
+                        watched = false;
+                    }
+                    None
+                }
+            };
+            let wait = next
+                .map(|time| Duration::from_secs(time.saturating_sub(now()).max(1) as u64))
+                .unwrap_or(self.config.reconcile())
+                .min(self.config.reconcile());
+            match rx.recv_timeout(wait) {
+                Ok(()) => {
+                    let debounce_until = Instant::now() + Duration::from_millis(350);
+                    while let Some(remaining) =
+                        debounce_until.checked_duration_since(Instant::now())
+                    {
+                        if rx.recv_timeout(remaining).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => anyhow::bail!("Filesystem watcher stopped"),
+            }
+        }
+    }
+
+    fn process(&mut self, entry: &Resource, previous: Option<&str>, stamp: &str) -> Result<()> {
         let scratch = tempfile::Builder::new()
             .prefix("note-")
             .tempdir_in(&self.config.state_dir)?;
         let input = scratch.path().join("bundle");
         let mut file = File::create_new(&input)?;
-        let resource = &entry.path;
-        self.dav.download(
-            resource,
-            &entry.revision,
-            self.config.download_limit(),
-            &mut file,
-        )?;
+        self.folders
+            .snapshot(entry, self.config.size_limit(), &mut file)?;
         file.flush()?;
         drop(file);
-        let source_hash = hash_file(&input)?;
-        let source_version = format!("{PIPELINE_REVISION}:{source_hash}");
+        let source_version = format!("{PIPELINE_REVISION}:{}", hash_file(&input)?);
+        let path = entry.relative.to_str().context("Unsupported note path")?;
         if Some(source_version.as_str()) == previous {
-            return self.state.unchanged(&resource.display(), stamp);
+            return self.state.unchanged(path, Some(stamp));
         }
 
         let pdf = scratch.path().join("note.pdf");
         let recordings = notability_render::convert(&input, scratch.path(), &pdf)
             .context("Reconstruct native note")?;
-        let (directory, title) = library_note(resource, self.originals.0.len());
+        let (directory, title) = library_note(&entry.relative);
+        let note_md = directory.join("note.md");
         let pdf_name = format!("note-{}.pdf", hash_file(&pdf)?);
-        let note_md = directory.child("note.md");
+        let native = relative_link(
+            &self.folders.processed.join(&directory),
+            &self.folders.source.join(&entry.relative),
+        )?;
         let mut markdown = format!(
-            "# {}\n\n[Rendered PDF]({}) · [Native {} backup]({}{})\n\n",
-            markdown_text(&title),
-            pdf_name,
-            resource
-                .name()
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase())
-                .unwrap_or_default(),
-            "../".repeat(directory.0.len()),
-            resource.link()
+            "# {}\n\n[Rendered PDF]({pdf_name}) · [Native backup]({native})\n\n",
+            markdown_text(&title)
         );
         if recordings.is_empty() {
             markdown.push_str("This note contains no embedded recordings.\n");
@@ -140,41 +195,19 @@ impl<'a> Worker<'a> {
             );
             markdown.push('\n');
         }
-        ensure!(
-            self.dav.stat(resource, false)?.revision == entry.revision,
-            "Backup changed during processing"
-        );
-        if stamp.is_none() {
-            let mut verification = tempfile::tempfile_in(scratch.path())?;
-            self.dav.download(
-                resource,
-                &entry.revision,
-                self.config.download_limit(),
-                &mut verification,
-            )?;
-            use std::io::{Seek, SeekFrom};
-            verification.seek(SeekFrom::Start(0))?;
-            ensure!(
-                digest_reader(verification)? == source_hash,
-                "Backup changed during processing"
-            );
-        }
-
-        self.dav.ensure_folder(&directory)?;
-        let file = File::open(&pdf)?;
-        self.dav.publish(
-            &directory.child(&pdf_name),
-            Body::sized(file, fs::metadata(pdf)?.len()),
-            "application/pdf",
-        )?;
-        self.dav
-            .publish(&note_md, markdown, "text/markdown; charset=utf-8")?;
+        self.folders.check(entry)?;
+        let directory = self.folders.output_dir(&directory)?;
+        self.folders
+            .publish(&directory, &pdf_name, File::open(pdf)?)?;
+        self.folders.check(entry)?;
+        self.folders
+            .publish(&directory, "note.md", markdown.as_bytes())?;
         self.state.complete(
-            &resource.display(),
+            path,
             &source_version,
             &pdf_name,
-            stamp,
-            &note_md.link(),
+            Some(stamp),
+            &path_link(&note_md)?,
             &title,
         )?;
         println!("Published one note with {} recording(s).", recordings.len());
@@ -183,121 +216,99 @@ impl<'a> Worker<'a> {
 
     fn publish_index(&self) -> Result<()> {
         let mut markdown = String::from(
-            "# Notability library\n\nEach note entry links to its rendered PDF, native backup, and any timestamped recordings.\n\n",
+            "# Notability library\n\nEach note links to its rendered PDF, native backup, and any timestamped recordings.\n\n",
         );
         for row in self.state.index_rows()? {
             use std::fmt::Write as _;
-            let folder = row
-                .source
-                .rsplit_once('/')
-                .map(|(folder, _)| folder)
-                .unwrap_or("");
-            let original = self.originals.display();
-            let folder = folder
-                .strip_prefix(&original)
-                .unwrap_or(folder)
-                .trim_start_matches('/');
-            let entry = row
-                .entry
-                .strip_prefix("Library/")
-                .context("Invalid index entry")?;
-            let location = if folder.is_empty() {
+            let subject = Path::new(&row.source)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or_default();
+            let location = if subject.is_empty() {
                 String::new()
             } else {
-                format!(" · {}", markdown_text(folder))
+                format!(" · {}", markdown_text(subject))
             };
             writeln!(
                 markdown,
-                "- [{}]({entry}){location}",
-                markdown_text(&row.title)
+                "- [{}]({}){location}",
+                markdown_text(&row.title),
+                row.entry
             )?;
         }
         let digest = hash_bytes(markdown.as_bytes());
-        if self.state.index_digest()?.as_deref() != Some(digest.as_str()) {
-            let library = Remote::root("Library");
-            self.dav.ensure_folder(&library)?;
-            self.dav.publish(
-                &library.child("index.md"),
-                markdown,
-                "text/markdown; charset=utf-8",
-            )?;
+        if self.state.index_digest()?.as_deref() != Some(digest.as_str())
+            || !self.folders.processed.join("index.md").is_file()
+        {
+            self.folders
+                .publish(&self.folders.processed, "index.md", markdown.as_bytes())?;
             self.state.set_index_digest(&digest)?;
         }
         Ok(())
     }
 }
 
-fn digest_reader(mut reader: impl Read) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    std::io::copy(&mut reader, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-fn stamp(entry: &Resource) -> Option<String> {
-    entry
-        .revision
-        .validator()
-        .map(|stamp| format!("{PIPELINE_REVISION}:{stamp}"))
-}
-
-fn discover(dav: &Dav, base: &Remote) -> Result<Vec<Resource>> {
-    let mut folders = vec![base.clone()];
-    let mut notes = Vec::new();
-    let mut resources = 0;
-    while let Some(folder) = folders.pop() {
-        ensure!(
-            folder.0.len() - base.0.len() <= 40,
-            "WebDAV backup is nested more than 40 levels"
-        );
-        for entry in dav.list(&folder)? {
-            resources += 1;
-            ensure!(
-                resources <= 100_000,
-                "WebDAV backup exceeds 100,000 resources"
-            );
-            if entry.path.name().starts_with('.') {
-                continue;
-            }
-            if entry.folder {
-                folders.push(entry.path);
-            } else if entry.path.name().rsplit_once('.').is_some_and(|(_, ext)| {
-                ext.eq_ignore_ascii_case("note") || ext.eq_ignore_ascii_case("ntb")
-            }) {
-                notes.push(entry);
-            }
-        }
+impl Scan {
+    fn add_deadline(&mut self, time: i64) {
+        self.next = Some(self.next.map_or(time, |current| current.min(time)));
     }
-    notes.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(notes)
 }
 
-fn display_segment(prefix: &str, label: &str, identity: &str) -> String {
-    let digest = hash_bytes(identity.as_bytes());
-    let label = label
-        .char_indices()
-        .take_while(|(index, character)| index + character.len_utf8() <= 160)
-        .last()
-        .map(|(index, character)| &label[..index + character.len_utf8()])
-        .unwrap_or("");
-    format!("{prefix}-{label}-{}", &digest[..16])
-}
-
-fn library_note(resource: &Remote, base_depth: usize) -> (Remote, String) {
-    let mut directory = Remote::root("Library");
-    let parents = &resource.0[base_depth..resource.0.len() - 1];
-    for part in parents {
-        directory = directory.child(&display_segment("folder", part, part));
+fn notify_change(result: notify::Result<Event>, tx: &SyncSender<()>) {
+    if result.is_err() || result.is_ok_and(|event| !matches!(event.kind, EventKind::Access(_))) {
+        let _ = tx.try_send(());
     }
-    let name = resource.name();
-    let title = name
-        .rsplit_once('.')
-        .map_or(name, |(title, _)| title)
-        .to_owned();
-    (
-        directory.child(&display_segment("note", &title, name)),
-        title,
-    )
+}
+
+fn stamp(entry: &Resource) -> String {
+    format!("{PIPELINE_REVISION}:{:?}", entry.revision)
+}
+
+fn library_note(resource: &Path) -> (PathBuf, String) {
+    let title = resource
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    // The full filename disambiguates .note and .ntb, and can never collide with a sibling source folder.
+    (resource.to_owned(), title)
+}
+
+fn encode(part: &str) -> String {
+    const SAFE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    utf8_percent_encode(part, SAFE).to_string()
+}
+
+fn path_link(path: &Path) -> Result<String> {
+    path.components()
+        .map(|part| {
+            let string = part
+                .as_os_str()
+                .to_str()
+                .context("Links require UTF-8 paths")?;
+            Ok(encode(string))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|parts| parts.join("/"))
+}
+
+fn relative_link(directory: &Path, target: &Path) -> Result<String> {
+    let common = directory
+        .components()
+        .zip(target.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let parents = "../".repeat(directory.components().count() - common);
+    let rest = target
+        .components()
+        .skip(common)
+        .map(|part| part.as_os_str())
+        .collect::<PathBuf>();
+    Ok(format!("{parents}{}", path_link(&rest)?))
 }
 
 pub fn markdown_text(input: &str) -> String {
@@ -325,7 +336,6 @@ pub fn render(input: &Path, output: &Path) -> Result<usize> {
     let work = tempfile::tempdir_in(directory)?;
     let pdf = work.path().join("render.pdf");
     let count = notability_render::convert(input, work.path(), &pdf)?.len();
-    // A hard link installs the finished file only if the destination is still free.
     fs::hard_link(&pdf, output).context("Install finished PDF")?;
     Ok(count)
 }

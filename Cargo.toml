@@ -3,27 +3,34 @@ members = ["crates/notability-render"]
 resolver = "3"
 
 [package]
-name = "notability-webdav"
-version = "0.1.0"
+name = "notability-agentic-sync"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+dav-server = { version = "0.11", default-features = false, features = ["localfs"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+security-framework = "3"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "net", "time", "signal", "sync", "macros"] }
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
+libc = "0.2"
+notify = "8"
 notability-render = { path = "crates/notability-render" }
 percent-encoding = "2"
 plist = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-roxmltree = "0.21"
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
-url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
-zip = { version = "4", default-features = false, features = ["deflate"] }
+tower = { version = "0.5", features = ["util"] }

@@ -1,6 +1,8 @@
 mod audio;
 mod config;
-mod dav;
+mod credentials;
+mod dav_server;
+mod folders;
 mod pipeline;
 mod state;
 
@@ -9,16 +11,17 @@ use std::{path::PathBuf, process::ExitCode, thread};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use config::Config;
+use folders::Folders;
 use state::State;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Archive Notability WebDAV backups as PDFs and local transcripts"
+    about = "Accept Notability backups, render PDFs, and transcribe recordings locally"
 )]
 struct Cli {
     /// Path to the TOML configuration.
-    #[arg(long, global = true, default_value = "config.local.toml")]
+    #[arg(long, global = true, default_value_os_t = config::default_path())]
     config: PathBuf,
     #[command(subcommand)]
     command: Action,
@@ -26,13 +29,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Store the configured WebDAV account's password in macOS Keychain.
-    SetPassword,
+    /// Create Raw and Processed, generate accounts and store passwords in Keychain.
+    Setup {
+        root: PathBuf,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long, default_value_t = config::listen())]
+        listen: std::net::SocketAddr,
+        #[arg(long, default_value_t = config::backup_user())]
+        username: String,
+    },
+    /// Show the local WebDAV connection details or copy its password.
+    Credentials {
+        #[arg(long)]
+        library: bool,
+        #[arg(long)]
+        copy: bool,
+    },
     /// Generate a LaunchAgent plist for this binary and config.
-    LaunchAgent { output: PathBuf },
-    /// Check the local model, binaries, Keychain and WebDAV source.
+    LaunchAgent {
+        output: PathBuf,
+        /// Stable path of the installed executable, such as a versioned installation symlink.
+        #[arg(long)]
+        executable: Option<PathBuf>,
+    },
+    /// Check the local model, tools, source and writable destination.
     Doctor,
-    /// Watch WebDAV or process one settled scan.
+    /// Run the WebDAV server and processor, or process one settled scan.
     Run {
         #[arg(long)]
         once: bool,
@@ -41,7 +64,7 @@ enum Action {
     Status,
     /// Clear retry delays for failed notes or rebuild a specific note.
     Retry {
-        /// Original path relative to the WebDAV root, including the backup folder.
+        /// Original file path relative to the configured source folder.
         path: Option<String>,
     },
     /// Render a native note locally and report embedded recording count.
@@ -54,29 +77,36 @@ fn run(cli: Cli) -> Result<()> {
         println!("Rendered PDF. Embedded recordings: {count}.");
         return Ok(());
     }
+    if let Action::Setup {
+        root,
+        model,
+        listen,
+        username,
+    } = cli.command
+    {
+        return credentials::setup(&cli.config, root, model, listen, username);
+    }
     let config = Config::read(&cli.config)?;
-    if matches!(cli.command, Action::SetPassword) {
-        return config.save_password();
+    if let Action::Credentials { library, copy } = cli.command {
+        return credentials::show(&config, library, copy);
+    }
+    if let Action::LaunchAgent { output, executable } = &cli.command {
+        return write_launch_agent(&cli.config, &config, output, executable.as_deref());
     }
     if matches!(cli.command, Action::Doctor) {
         audio::doctor(&config)?;
+        let folders = Folders::open(
+            &config.source_dir(),
+            &config.processed_dir(),
+            &config.state_dir,
+        )?;
         state::private_directory(&config.state_dir)?;
-        config
-            .dav()?
-            .stat(&config.originals()?, true)
-            .context("Read WebDAV backup collection")?;
-        println!("Local tools, model, private state directory, and WebDAV source are available.");
+        folders.check_writable()?;
+        credentials::Credentials::load(&config)?;
+        println!("Local tools, model, private state, source and processed folders are available.");
         return Ok(());
     }
-    if let Action::LaunchAgent { output } = &cli.command {
-        return write_launch_agent(&cli.config, &config, output);
-    }
-    let identity = format!(
-        "{}\n{}",
-        config.webdav_url.as_str().trim_end_matches('/'),
-        config.originals_dir
-    );
-    let state = State::open(&config.state_dir, &identity)?;
+    let state = State::open(&config.state_dir, &config.identity())?;
 
     match cli.command {
         Action::Status => state.print_status(),
@@ -87,11 +117,16 @@ fn run(cli: Cli) -> Result<()> {
         }
         Action::Run { once } => {
             let _lock = State::lock(&config.state_dir)?;
-            let mut worker = pipeline::Worker::open(&config, state)?;
+            let folders = Folders::open(
+                &config.source_dir(),
+                &config.processed_dir(),
+                &config.state_dir,
+            )?;
             if once {
-                let first = worker.scan()?;
+                let mut worker = pipeline::Worker::new(&config, folders, state);
+                let first = worker.scan()?.errors;
                 thread::sleep(config.settle());
-                let second = worker.scan()?;
+                let second = worker.scan()?.errors;
                 ensure!(
                     first + second == 0,
                     "{} note job(s) failed. See status for details.",
@@ -99,30 +134,60 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            loop {
-                if let Err(error) = worker.scan() {
-                    eprintln!("WebDAV scan failed: {error:#}");
-                }
-                thread::sleep(config.poll());
-            }
+            serve(config, folders, state)
         }
-        Action::SetPassword
-        | Action::Doctor
+        Action::Doctor
         | Action::Render { .. }
-        | Action::LaunchAgent { .. } => unreachable!(),
+        | Action::LaunchAgent { .. }
+        | Action::Setup { .. }
+        | Action::Credentials { .. } => unreachable!(),
     }
+}
+
+fn serve(config: Config, folders: Folders, state: State) -> Result<()> {
+    let credentials = credentials::Credentials::load(&config)?;
+    let (wake, signals) = std::sync::mpsc::sync_channel(1);
+    let router = dav_server::router(&config, &folders, credentials, wake.clone())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(16)
+        .build()?;
+    let listen = config.listen;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("Listen on {listen}"))?;
+        let (exit, worker) = tokio::sync::oneshot::channel();
+        thread::Builder::new()
+            .name("notability-processor".into())
+            .spawn(move || {
+                let result = pipeline::Worker::new(&config, folders, state).watch(wake, signals);
+                let _ = exit.send(result);
+            })?;
+        println!("WebDAV and processor are ready at {listen}.");
+        tokio::select! {
+            result = dav_server::serve(listener, router) => result,
+            result = worker => result.context("Folder worker exited unexpectedly")?,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    })
 }
 
 fn write_launch_agent(
     config_path: &std::path::Path,
     config: &Config,
     output: &std::path::Path,
+    executable: Option<&std::path::Path>,
 ) -> Result<()> {
     use plist::{Dictionary, Value};
     use std::io::Write;
 
     state::private_directory(&config.state_dir)?;
-    let executable = std::env::current_exe()?;
+    let executable = match executable {
+        Some(path) => std::path::absolute(path)?,
+        None => std::env::current_exe()?,
+    };
+    ensure!(executable.is_file(), "Installed executable is missing");
     let config_path = config_path.canonicalize()?;
     let standard_error = config.state_dir.join("service-error.log");
     let standard_output = config.state_dir.join("service.log");
@@ -136,7 +201,7 @@ fn write_launch_agent(
     let mut definition = Dictionary::new();
     definition.insert(
         "Label".into(),
-        Value::String("com.notability-webdav.worker".into()),
+        Value::String("local.homelab.notability-agentic-sync".into()),
     );
     definition.insert(
         "ProgramArguments".into(),

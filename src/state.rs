@@ -57,6 +57,7 @@ impl State {
         db.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA temp_store = MEMORY;
             CREATE TABLE IF NOT EXISTS notes (
                 path TEXT PRIMARY KEY,
                 observed TEXT,
@@ -86,7 +87,7 @@ impl State {
         )?;
         ensure!(
             current == identity,
-            "This state directory belongs to a different WebDAV library"
+            "This state directory belongs to a different source and processed folders"
         );
         Ok(Self { db })
     }
@@ -107,7 +108,10 @@ impl State {
 
     pub fn observe(&mut self, items: &[(String, String)], seen: i64) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute("UPDATE notes SET present = 0 WHERE present = 1", [])?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS scan_paths (path TEXT PRIMARY KEY);
+            DELETE FROM scan_paths;",
+        )?;
         {
             let mut query = tx.prepare_cached("
                 INSERT INTO notes(path, observed, observed_since, present) VALUES (?1, ?2, ?3, 1)
@@ -117,11 +121,14 @@ impl State {
                   retry_at = CASE WHEN notes.observed IS excluded.observed THEN notes.retry_at ELSE 0 END,
                   error = CASE WHEN notes.observed IS excluded.observed THEN notes.error ELSE NULL END,
                   observed = excluded.observed, present = 1
+                WHERE notes.present = 0 OR notes.observed IS NOT excluded.observed
             ")?;
             for (path, stamp) in items {
                 query.execute(params![path, stamp, seen])?;
+                tx.execute("INSERT INTO scan_paths VALUES (?1)", [path])?;
             }
         }
+        tx.execute("UPDATE notes SET present=0 WHERE present=1 AND path NOT IN (SELECT path FROM scan_paths)", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -168,13 +175,13 @@ impl State {
         Ok(())
     }
 
-    pub fn failure(&self, path: &str, failures: u32, error: &str) -> Result<()> {
+    pub fn failure(&self, path: &str, failures: u32, error: &str) -> Result<i64> {
         let retry = now() + i64::from((15_u32 << failures.min(8)).min(3600));
         self.db.execute(
             "UPDATE notes SET failures=?2, retry_at=?3, error=?4 WHERE path=?1",
             params![path, failures, retry, error],
         )?;
-        Ok(())
+        Ok(retry)
     }
 
     pub fn retry(&self, path: Option<&str>) -> Result<usize> {
@@ -231,7 +238,7 @@ impl State {
     pub fn print_status(&self) -> Result<()> {
         let mut query = self.db.prepare("
             SELECT count(*), count(published), count(error),
-            coalesce(sum(CASE WHEN error IS NULL AND (published IS NULL OR (observed NOT LIKE 'unvalidated:%' AND completed_validator IS NOT observed)) THEN 1 ELSE 0 END), 0)
+            coalesce(sum(CASE WHEN error IS NULL AND (published IS NULL OR (completed_validator IS NOT observed)) THEN 1 ELSE 0 END), 0)
             FROM notes WHERE present = 1
         ")?;
         let (present, published, errors, pending): (i64, i64, i64, i64) = query
@@ -239,7 +246,7 @@ impl State {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
         println!(
-            "{present} on WebDAV, {published} published, {errors} with errors, {pending} pending"
+            "{present} in source, {published} published, {errors} with errors, {pending} pending"
         );
         let mut query = self.db.prepare(
             "SELECT path,error FROM notes WHERE present=1 AND error IS NOT NULL ORDER BY path",

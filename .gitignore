@@ -15,4 +15,4 @@ __pycache__/
 *.sqlite*
 config.local.toml
 .env*
-com.notability-webdav.worker.plist
+local.homelab.notability-agentic-sync.plist
