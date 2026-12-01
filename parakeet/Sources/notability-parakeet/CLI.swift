@@ -41,7 +41,8 @@ enum Failure: Error {
             try audio.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(frameLimit), audio.length - audio.framePosition)))
             guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else { throw Failure.buffer }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-            let result = try await manager.transcribe(samples)
+            var decoderState = try TdtDecoderState()
+            let result = try await manager.transcribe(samples, decoderState: &decoderState)
             let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { continue }
             let duration = Double(buffer.frameLength) / 16000
