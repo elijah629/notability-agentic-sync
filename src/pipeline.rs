@@ -49,6 +49,7 @@ impl<'a> Worker<'a> {
             .collect();
         let scan_at = now();
         self.state.observe(&observations, scan_at)?;
+        let mut updated = 0;
         let mut result = Scan {
             errors: 0,
             next: None,
@@ -82,6 +83,11 @@ impl<'a> Worker<'a> {
                 )?);
                 eprintln!("A note job failed. See status for details.");
                 result.errors += 1;
+            } else {
+                updated += 1;
+                if updated == 1 || updated % 20 == 0 {
+                    self.publish_index()?;
+                }
             }
         }
         self.publish_index()?;

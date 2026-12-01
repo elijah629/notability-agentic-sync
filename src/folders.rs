@@ -113,7 +113,7 @@ impl Folders {
                 }
             }
         }
-        notes.sort_by(|a, b| a.relative.cmp(&b.relative));
+        notes.sort_by(|a, b| (a.revision.size, &a.relative).cmp(&(b.revision.size, &b.relative)));
         Ok(notes)
     }
 

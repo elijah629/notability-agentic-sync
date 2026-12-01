@@ -28,7 +28,7 @@ impl Bundle {
             if item.is_dir() {
                 continue;
             }
-            let name = item.name();
+            let name = item.name().context("Decode ZIP entry name")?;
             ensure!(
                 !item.is_symlink()
                     && !name.contains(['\\', '\0'])
@@ -40,7 +40,7 @@ impl Bundle {
                 continue;
             }
             ensure!(
-                entries.insert(name.to_owned(), index).is_none(),
+                entries.insert(name.into_owned(), index).is_none(),
                 "Duplicate bundle entry"
             );
             total = total
