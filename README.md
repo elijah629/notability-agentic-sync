@@ -64,6 +64,42 @@ Run `"$app" run --once` to process a settled scan without starting the server. U
 
 To upgrade, verify the new release checksum, run the installer with the extracted executable, then run `launchctl kickstart -k "gui/$(id -u)/local.homelab.notability-agentic-sync"`. Installed versions live under `~/.local/opt/notability-agentic-sync/releases/`.
 
+## Private Google Drive copy (optional)
+
+The public WebDAV server serves only the authenticated Raw backup share.
+The separate Drive helper copies finished PDFs and Markdown to Google Drive
+for remote reading. It never copies the processing database, credentials,
+temporary files or models. It does not delete existing Drive files.
+
+Install Google Drive for desktop, sign in and choose Stream files. Find the
+existing My Drive directory under `~/Library/CloudStorage`. Set the source to
+the existing `root_dir` from your local configuration (do not run setup again).
+
+```sh
+source_dir="/path/to/existing/Notability"
+drive="$HOME/Library/CloudStorage/GoogleDrive-your-account/My Drive"
+python3 scripts/drive-sync.py run --source "$source_dir" --drive "$drive" --dry-run
+python3 scripts/drive-sync.py run --source "$source_dir" --drive "$drive"
+python3 scripts/drive-sync.py install --source "$source_dir" --drive "$drive"
+agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+```
+
+The default destination is `School/Notability/Processed` in My Drive. Use
+`--folder` to select a different relative destination and `--interval` to
+change the default five-minute interval. Keep the destination private.
+Pass `--include-raw` to both run and install if native .note/.ntb backups
+should also be copied under the sibling Raw folder. Without that flag,
+native links in Markdown resolve only in the local archive.
+The desktop Drive application handles network uploads; the helper's
+success indicates a local copy, not confirmed upload to the cloud.
+
+To update a previously installed agent, boot it out with
+`launchctl bootout "gui/$(id -u)/local.homelab.notability-drive-sync"`,
+rerun install and bootstrap again. Logs are in the Notability Agentic Sync
+application support directory.
+
 ## Renderer and tests
 
 The Rust renderer handles native `.note` and `.ntb` bundles. It composites handwritten ink, text, media, and shapes above mapped imported PDF pages. Fonts, templates, and some pen effects can differ from Notability. Unsupported visible content and ambiguous page mappings appear in `status`, with the previous published entry preserved.
