@@ -6,6 +6,54 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
     echo "This release requires Apple Silicon macOS." >&2
     exit 1
 fi
+finish() {
+    app="$HOME/.local/bin/notability-agentic-sync"
+    domain="gui/$(id -u)"
+    service="$domain/local.homelab.notability-agentic-sync"
+    launchctl print "$service" >/dev/null
+    test -x "$HOME/.local/bin/notability-parakeet"
+    attempts=0
+    while :; do
+        status=$("$app" status)
+        printf '%s\n' "$status"
+        summary=$(printf '%s\n' "$status" | head -n 1)
+        if ! printf '%s\n' "$summary" | grep -q ', 0 with errors,'; then
+            echo "Processing reported an error; inspect status before uploading." >&2
+            return 1
+        fi
+        if printf '%s\n' "$summary" | grep -q ', 0 pending$'; then
+            break
+        fi
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 1440 ]; then
+            echo "Processing is still pending; the service remains active." >&2
+            return 1
+        fi
+        sleep 15
+    done
+    agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
+    if [ ! -f "$agent" ]; then
+        echo "Drive synchronization agent is not installed." >&2
+        return 1
+    fi
+    # Run in the interactive session; macOS may require explicit cloud-folder access.
+    /usr/bin/python3 - "$agent" <<'PY'
+import plistlib, subprocess, sys
+with open(sys.argv[1], "rb") as f:
+    args = plistlib.load(f)["ProgramArguments"]
+subprocess.run(args, check=True)
+PY
+    launchctl kickstart "$domain/local.homelab.notability-drive-sync" || true
+    echo "Local Drive mirror copied; Google Drive handles cloud upload."
+}
+if [ "${1:-}" = "--finish" ]; then
+    finish
+    exit
+fi
+if [ "$#" -ne 0 ]; then
+    echo "Usage: $0 [--finish]" >&2
+    exit 2
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tag=${NOTABILITY_RELEASE_TAG:-$(gh release view --repo "$repo" --json tagName --jq .tagName)}
@@ -48,63 +96,5 @@ fi
 "$HOME/.local/bin/notability-agentic-sync" --version
 
 if [ "${NOTABILITY_WAIT_AND_SYNC:-0}" = 1 ]; then
-    app="$HOME/.local/bin/notability-agentic-sync"
-    # Allow the GUI LaunchAgent to reprocess existing notes while keeping WebDAV available.
-    attempts=0
-    while :; do
-        status=$("$app" status)
-        printf '%s\n' "$status"
-        if ! printf '%s\n' "$status" | head -n 1 | grep -q '0 with errors'; then
-            echo "Processing reported an error; inspect status before uploading." >&2
-            exit 1
-        fi
-        if printf '%s\n' "$status" | head -n 1 | grep -q ', 0 pending
-        attempts=$((attempts + 1))
-        if [ "$attempts" -ge 1440 ]; then
-            echo "Processing is still pending; the service remains active." >&2
-            exit 1
-        fi
-        sleep 15
-    done
-    agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
-    if [ -f "$agent" ]; then
-        # Invoke with saved arguments under the interactive terminal's permissions.
-        # Do not read or modify the user's cloud credentials.
-        /usr/bin/python3 - "$agent" <<'PY'
-import plistlib, subprocess, sys
-with open(sys.argv[1], "rb") as f:
-    args = plistlib.load(f)["ProgramArguments"]
-subprocess.run(args, check=True)
-PY
-        launchctl kickstart -k "$domain/local.homelab.notability-drive-sync" || true
-    else
-        echo "Drive synchronization agent is not installed." >&2
-        exit 1
-    fi
-fi
-; then
-            break
-        fi
-        attempts=$((attempts + 1))
-        if [ "$attempts" -ge 1440 ]; then
-            echo "Processing is still pending; the service remains active." >&2
-            exit 1
-        fi
-        sleep 15
-    done
-    agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
-    if [ -f "$agent" ]; then
-        # Invoke with saved arguments under the interactive terminal's permissions.
-        # Do not read or modify the user's cloud credentials.
-        /usr/bin/python3 - "$agent" <<'PY'
-import plistlib, subprocess, sys
-with open(sys.argv[1], "rb") as f:
-    args = plistlib.load(f)["ProgramArguments"]
-subprocess.run(args, check=True)
-PY
-        launchctl kickstart -k "$domain/local.homelab.notability-drive-sync" || true
-    else
-        echo "Drive synchronization agent is not installed." >&2
-        exit 1
-    fi
+    finish
 fi
