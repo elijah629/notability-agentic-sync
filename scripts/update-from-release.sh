@@ -18,6 +18,13 @@ tar -xzf notability-agentic-sync-macos-arm64.tar.gz -C package
 # Verify the new engine can initialize before replacing the active executable.
 test -x package/notability-parakeet
 package/notability-parakeet --prepare
+# Exercise actual inference before installing the new release.
+if [ "${NOTABILITY_WAIT_AND_SYNC:-0}" = 1 ]; then
+    /usr/bin/say -o "$tmp/check.aiff" "This is a transcription test."
+    /opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -nostdin -i "$tmp/check.aiff" -ar 16000 -ac 1 -c:a pcm_s16le "$tmp/check.wav"
+    package/notability-parakeet "$tmp/check.wav" "$tmp/check.json"
+    /usr/bin/python3 -c 'import json,sys; assert any(s["text"].strip() for s in json.load(open(sys.argv[1]))["transcription"]), "Parakeet smoke test returned no speech"' "$tmp/check.json"
+fi
 install -d "$HOME/.local/bin"
 stage=$(mktemp "$HOME/.local/bin/.notability-parakeet.XXXXXXXX")
 install -m 755 package/notability-parakeet "$stage"
@@ -51,10 +58,32 @@ if [ "${NOTABILITY_WAIT_AND_SYNC:-0}" = 1 ]; then
             echo "Processing reported an error; inspect status before uploading." >&2
             exit 1
         fi
-        if printf '%s\n' "$status" | head -n 1 | grep -q ', 0 pending$'; then
-            # The old state initially reports zero until the new worker's first scan.
-            # Ensure it has observed the new pipeline revision before leaving the loop.
-            if [ "$attempts" -ge 2 ]; then break; fi
+        if printf '%s\n' "$status" | head -n 1 | grep -q ', 0 pending
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 1440 ]; then
+            echo "Processing is still pending; the service remains active." >&2
+            exit 1
+        fi
+        sleep 15
+    done
+    agent="$HOME/Library/LaunchAgents/local.homelab.notability-drive-sync.plist"
+    if [ -f "$agent" ]; then
+        # Invoke with saved arguments under the interactive terminal's permissions.
+        # Do not read or modify the user's cloud credentials.
+        /usr/bin/python3 - "$agent" <<'PY'
+import plistlib, subprocess, sys
+with open(sys.argv[1], "rb") as f:
+    args = plistlib.load(f)["ProgramArguments"]
+subprocess.run(args, check=True)
+PY
+        launchctl kickstart -k "$domain/local.homelab.notability-drive-sync" || true
+    else
+        echo "Drive synchronization agent is not installed." >&2
+        exit 1
+    fi
+fi
+; then
+            break
         fi
         attempts=$((attempts + 1))
         if [ "$attempts" -ge 1440 ]; then

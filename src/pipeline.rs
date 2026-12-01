@@ -17,7 +17,7 @@ use crate::{
     state::{State, now},
 };
 
-const PIPELINE_REVISION: &str = "3";
+pub const PIPELINE_REVISION: &str = "3";
 
 pub struct Worker<'a> {
     config: &'a Config,

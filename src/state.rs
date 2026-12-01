@@ -238,11 +238,11 @@ impl State {
     pub fn print_status(&self) -> Result<()> {
         let mut query = self.db.prepare("
             SELECT count(*), count(published), count(error),
-            coalesce(sum(CASE WHEN error IS NULL AND (published IS NULL OR (completed_validator IS NOT observed)) THEN 1 ELSE 0 END), 0)
+            coalesce(sum(CASE WHEN error IS NULL AND (published IS NULL OR completed_validator IS NOT observed OR coalesce(completed_validator, '') NOT LIKE ?1) THEN 1 ELSE 0 END), 0)
             FROM notes WHERE present = 1
         ")?;
         let (present, published, errors, pending): (i64, i64, i64, i64) = query
-            .query_row([], |row| {
+            .query_row([format!("{}:%", crate::pipeline::PIPELINE_REVISION)], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
         println!(

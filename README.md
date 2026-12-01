@@ -104,7 +104,7 @@ change the default five-minute interval. Keep the destination private.
 Pass `--include-raw` to both run and install if native .note/.ntb backups
 should also be copied under the sibling Raw folder. Without that flag,
 native links in Markdown resolve only in the local archive.
-The desktop Drive application handles network uploads; the helper's
+The helper copies files directly using Python filesystem operations, preserving modification times and publishing via atomic replacement. The desktop Drive application handles network uploads; the helper's
 success indicates a local copy, not confirmed upload to the cloud.
 
 To update a previously installed agent, boot it out with

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Copy Notability's published library to a private, mounted Google Drive folder."""
 import argparse
+import fnmatch
+import fcntl
+import stat
 import os
 from pathlib import Path
 import plistlib
@@ -47,31 +50,78 @@ def copy(root, dest, kind, extensions, dry_run):
     target = dest / kind
     if target.is_symlink() or not inside(target.resolve(), dest):
         raise ValueError(f"Unsafe destination: {target}")
-    # Only regular published files, never credentials, state, or temporary files.
-    # Do not delete remote files or follow source symlinks.
-    cmd = ["/usr/bin/rsync", "-rt", "--omit-dir-times",
-           "--exclude=.*", "--include=*/"]
-    for ext in extensions:
-        cmd.append("--include=" + ext)
-    cmd += ["--exclude=*"]
-    source = str(root / kind) + "/"
-    if dry_run:
-        cmd += ["--dry-run", "--itemize-changes"]
-        if not target.is_dir():
-            with tempfile.TemporaryDirectory() as empty:
-                subprocess.run(cmd + [source, empty + "/"], check=True)
-            return
-    else:
-        target.mkdir(parents=True, exist_ok=True)
-    subprocess.run(cmd + [source, str(target) + "/"], check=True)
+    source = root / kind
+    count = 0
+
+    def walk_error(error):
+        raise error
+
+    for directory, dirs, names in os.walk(source, followlinks=False, onerror=walk_error):
+        directory = Path(directory)
+        dirs[:] = [name for name in dirs if not name.startswith(".")
+                   and not (directory / name).is_symlink()]
+        output = target / directory.relative_to(source)
+        # Reject symlinks at every destination component before writing.
+        current = dest
+        for part in output.relative_to(dest).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"Unsafe destination: {current}")
+        if not inside(output.resolve(), target.resolve()):
+            raise ValueError(f"Destination escapes its root: {output}")
+        for name in names:
+            if name.startswith(".") or not any(fnmatch.fnmatchcase(name, ext) for ext in extensions):
+                continue
+            item = directory / name
+            before = item.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                continue
+            dst = output / name
+            try:
+                existing = dst.lstat()
+                if not stat.S_ISREG(existing.st_mode):
+                    raise ValueError(f"Unsafe destination: {dst}")
+                if existing.st_size == before.st_size and existing.st_mtime_ns // 1000000000 == before.st_mtime_ns // 1000000000:
+                    continue
+            except FileNotFoundError:
+                pass
+            count += 1
+            if dry_run:
+                print(f"Would copy {kind}/{item.relative_to(source)}")
+                continue
+            output.mkdir(parents=True, exist_ok=True)
+            # Native file operations avoid launching a separate rsync process,
+            # and unfinished copies never replace a published destination.
+            with tempfile.NamedTemporaryFile(prefix=".notability-sync-", dir=output, delete=False) as tmp:
+                temporary = Path(tmp.name)
+                try:
+                    fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as src:
+                        opened = os.fstat(src.fileno())
+                        if not stat.S_ISREG(opened.st_mode) or opened.st_ino != before.st_ino or opened.st_dev != before.st_dev:
+                            raise ValueError(f"Source changed: {item}")
+                        shutil.copyfileobj(src, tmp, length=1024 * 1024)
+                        after = os.fstat(src.fileno())
+                        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+                            raise ValueError(f"Source changed during copy: {item}")
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    os.replace(temporary, dst)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    print(f"{kind}: {count} files {'would be copied' if dry_run else 'copied'}")
 
 
 def run(args):
     root, drive, dest = locations(args)
-    # Copy native backups only when the operator explicitly opts in.
-    if args.include_raw:
-        copy(root, dest, "Raw", ["*.[nN][oO][tT][eE]", "*.[nN][tT][bB]"], args.dry_run)
-    copy(root, dest, "Processed", ["*.pdf", "*.md"], args.dry_run)
+    SUPPORT.mkdir(parents=True, exist_ok=True)
+    with open(SUPPORT / "drive-sync.lock", "a") as lock:
+        # Serialize manual sync with the scheduled LaunchAgent.
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if args.include_raw:
+            copy(root, dest, "Raw", ["*.[nN][oO][tT][eE]", "*.[nN][tT][bB]"], args.dry_run)
+        copy(root, dest, "Processed", ["*.pdf", "*.md"], args.dry_run)
 
 
 def atomic_write(path, data, mode):
