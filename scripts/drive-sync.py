@@ -54,12 +54,16 @@ def copy(root, dest, kind, extensions, dry_run):
     for ext in extensions:
         cmd.append("--include=" + ext)
     cmd += ["--exclude=*"]
+    source = str(root / kind) + "/"
     if dry_run:
         cmd += ["--dry-run", "--itemize-changes"]
+        if not target.is_dir():
+            with tempfile.TemporaryDirectory() as empty:
+                subprocess.run(cmd + [source, empty + "/"], check=True)
+            return
     else:
         target.mkdir(parents=True, exist_ok=True)
-    cmd += [str(root / kind) + "/", str(target) + "/"]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd + [source, str(target) + "/"], check=True)
 
 
 def run(args):
