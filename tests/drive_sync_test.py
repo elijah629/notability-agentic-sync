@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 spec = importlib.util.spec_from_file_location("drive_sync", SCRIPTS / "drive-sync.py")
@@ -57,6 +58,17 @@ class Mirror(unittest.TestCase):
         drive_sync.copy_processed(self.root, self.dest, True, False)
         transcript = self.dest / self.note.relative_to(self.root) / "note.md"
         self.assertIn("[Native backup]", transcript.read_text())
+
+    def test_uses_hidden_staging_for_file_provider_replacement(self):
+        output = self.box / "note.md"
+        output.write_bytes(b"old")
+        real_replace = drive_sync.os.replace
+        with patch.object(drive_sync.os, "replace", wraps=real_replace) as replace:
+            drive_sync.atomic_write(output, b"new", 0o600)
+        staged, destination = replace.call_args.args
+        self.assertTrue(staged.name.startswith(".notability-sync-"))
+        self.assertEqual(destination, output)
+        self.assertEqual(output.read_bytes(), b"new")
 
     def test_rejects_index_escape_before_writing_drive(self):
         with (self.root / "Processed/index.md").open("a") as index:

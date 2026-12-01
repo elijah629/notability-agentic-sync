@@ -218,7 +218,9 @@ def run(args):
 
 def atomic_write(path, data, mode):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+    # A visible temporary filename can be published immediately by Drive for
+    # desktop, before its replacement of the destination is complete.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".notability-sync-", delete=False) as tmp:
         temporary = Path(tmp.name)
         try:
             tmp.write(data)
@@ -236,7 +238,7 @@ def install(args):
     executable = Path.home() / ".local/bin/notability-drive-sync.py"
     atomic_write(executable, Path(__file__).read_bytes(), 0o700)
     plist = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    argv = ["/usr/bin/python3", str(executable), "run", "--source", str(root),
+    argv = [sys.executable, str(executable), "run", "--source", str(root),
             "--drive", str(drive), "--folder", args.folder]
     if args.include_raw:
         argv.append("--include-raw")
