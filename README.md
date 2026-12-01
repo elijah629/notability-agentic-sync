@@ -105,8 +105,9 @@ Pass `--include-raw` to both run and install if native .note/.ntb backups
 should also be copied under the sibling Raw folder. Without that flag,
 the Drive copy omits native links.
 The helper follows the published index and keeps one current `note.pdf` and
-`note.md` per note folder. Subsequent revisions replace those stable paths
-atomically. Export checksums are stored locally to avoid rewriting unchanged
+`note.md` per note folder. The helper stages the complete file before publication. If
+Drive for desktop disallows a rename over an existing file, it updates that
+file through its existing path. Export checksums are stored locally to avoid rewriting unchanged
 files. Google Drive handles the upload after the helper finishes.
 
 To update a previously installed agent, boot it out with

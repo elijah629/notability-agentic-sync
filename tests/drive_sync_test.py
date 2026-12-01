@@ -70,6 +70,15 @@ class Mirror(unittest.TestCase):
         self.assertEqual(destination, output)
         self.assertEqual(output.read_bytes(), b"new")
 
+    def test_updates_existing_drive_file_if_provider_denies_rename(self):
+        output = self.box / "note.md"
+        output.write_bytes(b"previous longer content")
+        inode = output.stat().st_ino
+        with patch.object(drive_sync.os, "replace", side_effect=PermissionError):
+            drive_sync.atomic_write(output, b"new", 0o600, drive_export=True)
+        self.assertEqual(output.stat().st_ino, inode)
+        self.assertEqual(output.read_bytes(), b"new")
+
     def test_rejects_index_escape_before_writing_drive(self):
         with (self.root / "Processed/index.md").open("a") as index:
             index.write("- [Other](../Private/note.md)\n")

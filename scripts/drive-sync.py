@@ -113,7 +113,7 @@ def copy(root, dest, kind, extensions, dry_run):
                     tmp.flush()
                     os.fsync(tmp.fileno())
                     os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
-                    os.replace(temporary, dst)
+                    replace_drive_export(temporary, dst)
                 finally:
                     temporary.unlink(missing_ok=True)
     print(f"{kind}: {count} files {'would be copied' if dry_run else 'copied'}")
@@ -153,6 +153,26 @@ def processed_plan(source, include_raw):
     yield Path("index.md"), index.encode("utf-8"), None
 
 
+def replace_drive_export(temporary, destination):
+    try:
+        os.replace(temporary, destination)
+    except PermissionError:
+        # File Provider can permit editing an existing document while rejecting
+        # a background rename over it. The staged bytes are complete here.
+        original = destination.lstat()
+        if not stat.S_ISREG(original.st_mode):
+            raise
+        flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with temporary.open("rb") as staged, os.fdopen(os.open(destination, flags), "wb") as output:
+            opened = os.fstat(output.fileno())
+            if (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
+                raise ValueError("Drive destination changed before its contents could be updated")
+            shutil.copyfileobj(staged, output, length=1024 * 1024)
+            output.truncate()
+            output.flush()
+            os.fsync(output.fileno())
+
+
 def write_pdf(path, source, expected):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".notability-sync-", delete=False) as out:
         temporary = Path(out.name)
@@ -166,7 +186,7 @@ def write_pdf(path, source, expected):
                 raise ValueError("A published PDF changed while being copied")
             out.flush()
             os.fsync(out.fileno())
-            os.replace(temporary, path)
+            replace_drive_export(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -199,7 +219,7 @@ def copy_processed(root, dest, include_raw, dry_run):
             publish(path.with_name("note.pdf"), digest, pdf.stat().st_size,
                     lambda output: write_pdf(output, pdf, digest))
         digest = hashlib.sha256(markdown).hexdigest()
-        publish(path, digest, len(markdown), lambda output: atomic_write(output, markdown, 0o600))
+        publish(path, digest, len(markdown), lambda output: atomic_write(output, markdown, 0o600, drive_export=True))
     if not dry_run and current != before:
         atomic_write(ledger, json.dumps(current, sort_keys=True).encode("utf-8"), 0o600)
     print(f"Processed: {copied} current files {'would be copied' if dry_run else 'copied'}")
@@ -216,7 +236,7 @@ def run(args):
         copy_processed(root, dest, args.include_raw, args.dry_run)
 
 
-def atomic_write(path, data, mode):
+def atomic_write(path, data, mode, drive_export=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     # A visible temporary filename can be published immediately by Drive for
     # desktop, before its replacement of the destination is complete.
@@ -227,7 +247,10 @@ def atomic_write(path, data, mode):
             tmp.flush()
             os.fchmod(tmp.fileno(), mode)
             os.fsync(tmp.fileno())
-            os.replace(temporary, path)
+            if drive_export:
+                replace_drive_export(temporary, path)
+            else:
+                os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
